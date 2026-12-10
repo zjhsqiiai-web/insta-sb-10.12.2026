@@ -6,7 +6,7 @@ from curl_cffi.requests import AsyncSession
 
 # --- ONLY 2 ENV VARS NEEDED IN RAILWAY ---
 RAW_COOKIE = os.environ["IG_COOKIE"].strip()
-OWNER = os.environ["OWNER"].strip().lstrip("@")  # Owner's IG username OR numeric user ID
+OWNER = os.environ["OWNER"].strip().lstrip("@")  # Username OR numeric user ID
 PREFIX = "^"
 
 
@@ -28,6 +28,7 @@ class InstaBot:
         self.cookies = parse_cookies(RAW_COOKIE)
         self.csrf = self.cookies.get("csrftoken", "")
         self.bot_id = self.cookies.get("ds_user_id", "")
+        self.owner_username = OWNER.lower()
         self.owner_id: str | None = OWNER if OWNER.isdigit() else None
         self.seen_items: set[str] = set()
         self.initialized = False
@@ -41,7 +42,7 @@ class InstaBot:
                 "x-csrftoken": self.csrf,
                 "x-ig-app-id": "936619743392459",
                 "x-asbd-id": "359341",
-                "x-ig-www-claim": "0",  # Auto-syncs on first response
+                "x-ig-www-claim": "0",
                 "x-requested-with": "XMLHttpRequest",
                 "origin": "https://www.instagram.com",
                 "referer": "https://www.instagram.com/direct/inbox/",
@@ -69,22 +70,19 @@ class InstaBot:
             return False
         return True
 
-    async def resolve_owner(self):
+    def _try_resolve_owner_from_threads(self, threads: list):
         if self.owner_id:
             return
-        url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={OWNER}"
-        resp = await self.session.get(url)
-        self._sync_state(resp)
-        if resp.status_code == 200:
-            self.owner_id = str(resp.json()["data"]["user"]["id"])
-            print(f"[*] Resolved owner @{OWNER} -> ID {self.owner_id}")
-        else:
-            raise RuntimeError(f"Failed to resolve owner @{OWNER}: {resp.status_code}")
+        for thread in threads:
+            for user in thread.get("users", []):
+                if str(user.get("username", "")).lower() == self.owner_username:
+                    self.owner_id = str(user.get("pk") or user.get("id"))
+                    print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
+                    return
 
     async def send_dm(self, thread_id: str, text: str):
         if self.circuit_open:
             return
-        # Natural typing delay
         await asyncio.sleep(min(max(len(text) * random.uniform(0.04, 0.09), 0.8), 4.0))
 
         otid = generate_otid()
@@ -128,13 +126,12 @@ class InstaBot:
             await self.send_queue.put((thread_id, f"thread: {thread_id}"))
         elif cmd == "help":
             await self.send_queue.put((thread_id, "commands: ^ping | ^say <msg> | ^id | ^help"))
-        # Add your custom commands here with elif cmd == "...":
 
     async def poll_inbox(self):
         url = (
             "https://www.instagram.com/api/v1/direct_v2/inbox/"
             "?visual_message_return_type=unseen&thread_message_limit=5"
-            "&persistentBadging=true&limit=15"
+            "&persistentBadging=true&limit=20"
         )
         while not self.circuit_open:
             try:
@@ -145,6 +142,8 @@ class InstaBot:
 
                 if resp.status_code == 200:
                     threads = resp.json().get("inbox", {}).get("threads", [])
+                    self._try_resolve_owner_from_threads(threads)
+
                     for thread in threads:
                         tid = str(thread["thread_id"])
                         for item in reversed(thread.get("items", [])):
@@ -154,22 +153,24 @@ class InstaBot:
 
                             self.seen_items.add(item_id)
                             if not self.initialized:
-                                continue  # Skip old messages on startup
+                                continue
 
                             sender_id = str(item.get("user_id", ""))
                             text = item.get("text", "")
 
-                            if sender_id == self.owner_id and isinstance(text, str) and text.startswith(PREFIX):
+                            if self.owner_id and sender_id == self.owner_id and isinstance(text, str) and text.startswith(PREFIX):
                                 print(f"[CMD] {text} (thread {tid})")
                                 await self.handle_command(tid, text)
 
                     if not self.initialized:
                         self.initialized = True
-                        print(f"[*] Bot online (ID: {self.bot_id}) | Listening to owner {self.owner_id}")
+                        status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username} in inbox"
+                        print(f"[*] Bot online (ID: {self.bot_id}) | Owner: {status}")
 
-                    # Prevent memory growth over days of uptime
                     if len(self.seen_items) > 2000:
                         self.seen_items = set(list(self.seen_items)[-1000:])
+                else:
+                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:150]}")
 
             except Exception as e:
                 print(f"[!] Poll error: {e}")
@@ -177,7 +178,6 @@ class InstaBot:
             await asyncio.sleep(random.uniform(2.5, 4.5))
 
     async def run(self):
-        await self.resolve_owner()
         worker = asyncio.create_task(self.sender_worker())
         try:
             await self.poll_inbox()
