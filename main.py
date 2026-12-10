@@ -12,8 +12,6 @@ from urllib.parse import unquote
 from curl_cffi.requests import AsyncSession
 
 # --- SAME 2 ENV VARS IN RAILWAY ---
-# Supports: single cookie, comma-separated session IDs (session1, session2, session3),
-# newline-separated sessions, or full cookies separated by |||
 RAW_COOKIES = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
@@ -101,7 +99,6 @@ def extract_error_code(text: str) -> str:
 
 
 def salt_text(text: str) -> str:
-    """Adds invisible zero-width variance so Meta's duplicate-content hash sees unique payloads."""
     salt = "".join(random.choices(ZW_CHARS, k=random.randint(2, 4)))
     if " " in text:
         parts = text.split(" ")
@@ -146,13 +143,14 @@ class IGAccount:
         self.mid = self.cookies.get("mid", "")
 
         self.circuit_open = False
-        # Separate cooldown buckets so DM and GC-title throttles don't reset each other
         self.dm_cooldown_until = 0.0
         self.title_cooldown_until = 0.0
         self.poll_cooldown_until = 0.0
         self.dm_rl_streak = 0
         self.title_rl_streak = 0
         self.poll_rl_streak = 0
+        self.dm_sent = 0
+        self.title_sent = 0
 
         auth_payload = json.dumps(
             {"ds_user_id": self.bot_id, "sessionid": self.sessionid},
@@ -197,13 +195,38 @@ class IGAccount:
         new_claim = resp.headers.get("x-ig-set-www-claim")
         if new_claim and new_claim != "0":
             self.session.headers["X-IG-WWW-Claim"] = new_claim
+
+        new_mid = resp.headers.get("ig-set-x-mid") or resp.cookies.get("mid")
+        if new_mid:
+            self.mid = new_mid
+            self.session.headers["X-MID"] = new_mid
+
         new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
+        if not new_csrf:
+            set_cookies = (
+                resp.headers.get_list("set-cookie")
+                if hasattr(resp.headers, "get_list")
+                else [resp.headers.get("set-cookie", "")]
+            )
+            for sc in set_cookies:
+                m = re.search(r"csrftoken=([^;]+)", sc or "")
+                if m and m.group(1):
+                    new_csrf = m.group(1)
+                    break
+
         if new_csrf:
             self.csrf = new_csrf
             self.session.headers["X-CSRFToken"] = new_csrf
 
+    def reset_cooldowns(self):
+        self.dm_cooldown_until = 0.0
+        self.title_cooldown_until = 0.0
+        self.poll_cooldown_until = 0.0
+        self.dm_rl_streak = 0
+        self.title_rl_streak = 0
+        self.poll_rl_streak = 0
+
     def check_response(self, resp, kind: str = "poll") -> str:
-        """kind: 'dm', 'title', or 'poll'."""
         if resp.status_code in (301, 302):
             self.circuit_open = True
             print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh session.")
@@ -278,6 +301,8 @@ class IGAccount:
             "_uuid": self.device_uuid,
             "device_id": self.android_id,
         }
+        if self.csrf:
+            payload["_csrftoken"] = self.csrf
 
         try:
             resp = await self.session.post(
@@ -289,9 +314,12 @@ class IGAccount:
             state = self.check_response(resp, kind="dm")
             if state == "server_error":
                 print(f"[ACC#{self.index}!] Send {resp.status_code} (contention) — 1.5s pause")
-            elif state == "ok" and resp.status_code != 200:
-                print(f"[ACC#{self.index}!] Send {resp.status_code}: {resp.text[:160]}")
-                return "error"
+            elif state == "ok":
+                if resp.status_code == 200:
+                    self.dm_sent += 1
+                else:
+                    print(f"[ACC#{self.index}!] Send {resp.status_code}: {resp.text[:160]}")
+                    return "error"
             return state
         except Exception as e:
             print(f"[ACC#{self.index}!] Net error: {e}")
@@ -320,9 +348,12 @@ class IGAccount:
             state = self.check_response(resp, kind="title")
             if state == "server_error":
                 print(f"[ACC#{self.index}!] Title {resp.status_code} (thread lock) — 1.5s pause")
-            elif state == "ok" and resp.status_code != 200:
-                print(f"[ACC#{self.index}!] Title {resp.status_code}: {resp.text[:160]}")
-                return "error"
+            elif state == "ok":
+                if resp.status_code == 200:
+                    self.title_sent += 1
+                else:
+                    print(f"[ACC#{self.index}!] Title {resp.status_code}: {resp.text[:160]}")
+                    return "error"
             return state
         except Exception as e:
             print(f"[ACC#{self.index}!] Net error: {e}")
@@ -386,6 +417,24 @@ class InstaBot:
                     print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
                     return
 
+    async def _warm_account(self, acc: IGAccount):
+        """Ensures raw sessionid accounts receive valid csrftoken, mid, and x-ig-www-claim."""
+        if not acc.csrf or acc.session.headers.get("X-IG-WWW-Claim") == "0":
+            warm = await acc.session.get(
+                f"{API_BASE}/direct_v2/inbox/",
+                params={"limit": "1", "thread_message_limit": "1", "folder": "0"},
+                allow_redirects=False,
+            )
+            acc.sync_state(warm)
+
+        if not acc.csrf:
+            fh = await acc.session.get(
+                f"{API_BASE}/si/fetch_headers/",
+                params={"challenge_type": "signup", "guid": acc.device_uuid.replace("-", "")},
+                allow_redirects=False,
+            )
+            acc.sync_state(fh)
+
     async def bootstrap(self) -> bool:
         for acc in self.accounts:
             me = await acc.session.get(
@@ -398,7 +447,13 @@ class InstaBot:
                 continue
             if me.status_code == 200:
                 acc.username = me.json().get("user", {}).get("username", f"acc{acc.index}")
-                print(f"[*] ACC#{acc.index} verified as @{acc.username}")
+
+            await self._warm_account(acc)
+            claim_ok = acc.session.headers.get("X-IG-WWW-Claim", "0") != "0"
+            print(
+                f"[*] ACC#{acc.index} verified as @{acc.username} "
+                f"| csrf={'OK' if acc.csrf else 'MISSING'} | claim={'OK' if claim_ok else '0'}"
+            )
 
         if self.listener.circuit_open and not self._failover_listener():
             return False
@@ -475,7 +530,6 @@ class InstaBot:
     async def _account_cs_loop(
         self, acc: IGAccount, thread_id: str, variants: list[str], delay: float, start_offset: float = 0.0
     ):
-        """Sequential 1-in-flight loop per account with invisible payload salting."""
         pool = list(range(len(variants)))
         random.shuffle(pool)
         idx = 0
@@ -488,7 +542,7 @@ class InstaBot:
             while not acc.circuit_open:
                 now = time.monotonic()
                 if now < acc.dm_cooldown_until:
-                    await asyncio.sleep(acc.dm_cooldown_until - now)
+                    await asyncio.sleep(min(acc.dm_cooldown_until - now, 2.0))
                     continue
 
                 if idx >= len(pool):
@@ -611,8 +665,12 @@ class InstaBot:
                     dm_wait = max(0, int(a.dm_cooldown_until - now))
                     t_wait = max(0, int(a.title_cooldown_until - now))
                     st = f"dm:{dm_wait}s title:{t_wait}s" if (dm_wait or t_wait) else "ready"
-                lines.append(f"ACC#{a.index} @{a.username}: {st}")
+                lines.append(f"ACC#{a.index} @{a.username}: {st} (dm:{a.dm_sent} title:{a.title_sent})")
             await self._reply(thread_id, "\n".join(lines))
+        elif cmd == "reset":
+            for a in self.accounts:
+                a.reset_cooldowns()
+            await self._reply(thread_id, "cooldowns cleared.")
         elif cmd == "say":
             if args:
                 await self._reply(thread_id, args)
@@ -621,7 +679,7 @@ class InstaBot:
         elif cmd == "help":
             await self._reply(
                 thread_id,
-                "commands: ^cs <msg> <sec> | ^uncs / ^unspam | ^gcnc <name> <sec> | ^ungcnc | ^stop | ^stopall | ^status | ^say <msg> | ^ping | ^id",
+                "commands: ^cs <msg> <sec> | ^uncs / ^unspam | ^gcnc <name> <sec> | ^ungcnc | ^stop | ^stopall | ^status | ^reset | ^say <msg> | ^ping | ^id",
             )
         elif cmd == "cs":
             if not args:
