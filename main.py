@@ -1,21 +1,32 @@
 import asyncio
 import os
 import random
+import re
 import time
 from curl_cffi.requests import AsyncSession
 
 # --- ONLY 2 ENV VARS NEEDED IN RAILWAY ---
-RAW_COOKIE = os.environ["IG_COOKIE"].strip()
+RAW_COOKIE = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")  # Username OR numeric user ID
 PREFIX = "^"
 
+API_BASE = "https://i.instagram.com/api/v1"
+MOBILE_UA = (
+    "Instagram 355.0.0.46.103 Android (33/13; 480dpi; 1080x2400; "
+    "Samsung; SM-S918B; dm3q; qcom; en_US; 658957819)"
+)
+
 
 def parse_cookies(raw: str) -> dict:
+    cleaned = raw.strip().strip('"').strip("'")
+    cleaned = re.sub(r"^cookie\s*:\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("\r", "").replace("\n", "")
     cookies = {}
-    for part in raw.split(";"):
+    for part in cleaned.split(";"):
         if "=" in part:
             k, v = part.strip().split("=", 1)
-            cookies[k] = v
+            if k:
+                cookies[k.strip()] = v.strip()
     return cookies
 
 
@@ -33,7 +44,16 @@ class InstaBot:
         self.seen_items: set[str] = set()
         self.initialized = False
         self.circuit_open = False
+        self.using_mobile_ua = False
         self.send_queue: asyncio.Queue = asyncio.Queue()
+
+        if not self.cookies.get("sessionid"):
+            raise RuntimeError("IG_COOKIE is missing 'sessionid'. Check your Railway variable.")
+
+        print(
+            f"[*] Loaded cookie | ds_user_id={self.bot_id or 'missing'} "
+            f"| sessionid=OK | csrftoken={'OK' if self.csrf else 'missing'}"
+        )
 
         self.session = AsyncSession(
             impersonate="chrome",
@@ -45,7 +65,7 @@ class InstaBot:
                 "x-ig-www-claim": "0",
                 "x-requested-with": "XMLHttpRequest",
                 "origin": "https://www.instagram.com",
-                "referer": "https://www.instagram.com/direct/inbox/",
+                "referer": "https://www.instagram.com/",
                 "accept": "*/*",
                 "accept-language": "en-US,en;q=0.9",
             },
@@ -56,27 +76,44 @@ class InstaBot:
         if new_claim and new_claim != "0":
             self.session.headers["x-ig-www-claim"] = new_claim
 
-        new_csrf = resp.cookies.get("csrftoken")
+        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
         if new_csrf:
             self.csrf = new_csrf
             self.session.headers["x-csrftoken"] = new_csrf
 
+    def _switch_to_mobile_ua(self):
+        self.using_mobile_ua = True
+        self.session.headers["user-agent"] = MOBILE_UA
+        self.session.headers["x-ig-app-id"] = "936619743392459"
+        print("[*] Switched to mobile User-Agent for i.instagram.com")
+
     def _is_safe(self, resp) -> bool:
+        if resp.status_code in (301, 302):
+            self.circuit_open = True
+            print(f"[!] Session redirected ({resp.status_code}) -> {resp.headers.get('location')}. Refresh IG_COOKIE.")
+            return False
+
         body = resp.text.lower()
         flags = ("challenge_required", "checkpoint_required", "feedback_required", "login_required")
-        if resp.status_code in (403, 429) or any(f in body for f in flags):
+        if resp.status_code in (401, 403, 429) or any(f in body for f in flags):
             self.circuit_open = True
-            print(f"[!] SAFETY TRIP ({resp.status_code}): {resp.text[:200]}")
+            print(f"[!] SAFETY TRIP ({resp.status_code}): {resp.text[:250]}")
             return False
         return True
 
-    def _try_resolve_owner_from_threads(self, threads: list):
+    def _try_resolve_owner(self, data: dict):
         if self.owner_id:
             return
-        for thread in threads:
+        viewer = data.get("viewer") or {}
+        if str(viewer.get("username", "")).lower() == self.owner_username:
+            self.owner_id = str(viewer.get("pk") or viewer.get("pk_id") or viewer.get("id"))
+            print(f"[*] Resolved owner @{self.owner_username} (self) -> ID {self.owner_id}")
+            return
+
+        for thread in data.get("inbox", {}).get("threads", []):
             for user in thread.get("users", []):
                 if str(user.get("username", "")).lower() == self.owner_username:
-                    self.owner_id = str(user.get("pk") or user.get("id"))
+                    self.owner_id = str(user.get("pk") or user.get("pk_id") or user.get("id"))
                     print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
                     return
 
@@ -86,7 +123,7 @@ class InstaBot:
         await asyncio.sleep(min(max(len(text) * random.uniform(0.04, 0.09), 0.8), 4.0))
 
         otid = generate_otid()
-        url = "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/text/"
+        url = f"{API_BASE}/direct_v2/threads/broadcast/text/"
         payload = {
             "action": "send_item",
             "thread_ids": f"[{thread_id}]",
@@ -96,10 +133,13 @@ class InstaBot:
             "is_shh_mode": "0",
             "send_attribution": "direct_thread",
         }
-        resp = await self.session.post(url, data=payload)
+        resp = await self.session.post(url, data=payload, allow_redirects=False)
         self._sync_state(resp)
         if self._is_safe(resp):
-            print(f"[+] Sent to {thread_id}: {text[:50]}")
+            if resp.status_code == 200:
+                print(f"[+] Sent to {thread_id}: {text[:50]}")
+            else:
+                print(f"[!] Send failed ({resp.status_code}): {resp.text[:200]}")
 
     async def sender_worker(self):
         while True:
@@ -129,20 +169,26 @@ class InstaBot:
 
     async def poll_inbox(self):
         url = (
-            "https://www.instagram.com/api/v1/direct_v2/inbox/"
+            f"{API_BASE}/direct_v2/inbox/"
             "?visual_message_return_type=unseen&thread_message_limit=5"
             "&persistentBadging=true&limit=20"
         )
         while not self.circuit_open:
             try:
-                resp = await self.session.get(url)
+                resp = await self.session.get(url, allow_redirects=False)
                 self._sync_state(resp)
+
+                if resp.status_code == 400 and "useragent mismatch" in resp.text.lower() and not self.using_mobile_ua:
+                    self._switch_to_mobile_ua()
+                    continue
+
                 if not self._is_safe(resp):
                     break
 
                 if resp.status_code == 200:
-                    threads = resp.json().get("inbox", {}).get("threads", [])
-                    self._try_resolve_owner_from_threads(threads)
+                    data = resp.json()
+                    self._try_resolve_owner(data)
+                    threads = data.get("inbox", {}).get("threads", [])
 
                     for thread in threads:
                         tid = str(thread["thread_id"])
@@ -165,17 +211,19 @@ class InstaBot:
                     if not self.initialized:
                         self.initialized = True
                         status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username} in inbox"
-                        print(f"[*] Bot online (ID: {self.bot_id}) | Owner: {status}")
+                        print(f"[*] Bot online (ID: {self.bot_id}) | Threads: {len(threads)} | Owner: {status}")
 
                     if len(self.seen_items) > 2000:
                         self.seen_items = set(list(self.seen_items)[-1000:])
                 else:
-                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:150]}")
+                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:250]}")
 
             except Exception as e:
                 print(f"[!] Poll error: {e}")
 
             await asyncio.sleep(random.uniform(2.5, 4.5))
+
+        print("[!] Worker halted cleanly. Fix issue above and redeploy.")
 
     async def run(self):
         worker = asyncio.create_task(self.sender_worker())
