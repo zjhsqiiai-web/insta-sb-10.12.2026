@@ -1,18 +1,20 @@
 import asyncio
+import hashlib
 import os
 import random
 import re
 import time
+import uuid
 from curl_cffi.requests import AsyncSession
 
-# --- ONLY 2 ENV VARS NEEDED IN RAILWAY ---
+# --- SAME 2 ENV VARS IN RAILWAY ---
 RAW_COOKIE = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")  # Username OR numeric user ID
 PREFIX = "^"
 
 API_BASE = "https://i.instagram.com/api/v1"
-MOBILE_UA = (
-    "Instagram 355.0.0.46.103 Android (33/13; 480dpi; 1080x2400; "
+ANDROID_UA = (
+    "Instagram 449.0.0.48.84 Android (33/13; 480dpi; 1080x2400; "
     "Samsung; SM-S918B; dm3q; qcom; en_US; 658957819)"
 )
 
@@ -44,48 +46,59 @@ class InstaBot:
         self.seen_items: set[str] = set()
         self.initialized = False
         self.circuit_open = False
-        self.using_mobile_ua = False
         self.send_queue: asyncio.Queue = asyncio.Queue()
 
         if not self.cookies.get("sessionid"):
             raise RuntimeError("IG_COOKIE is missing 'sessionid'. Check your Railway variable.")
 
+        # Stable device IDs tied to this account so redeploys look like the same phone
+        seed = self.bot_id or self.cookies["sessionid"][:16]
+        self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ig-dev-{seed}"))
+        self.android_id = "android-" + hashlib.md5(seed.encode()).hexdigest()[:16]
+        self.pigeon_session = f"UFS-{uuid.uuid4()}-0"
+
         print(
             f"[*] Loaded cookie | ds_user_id={self.bot_id or 'missing'} "
-            f"| sessionid=OK | csrftoken={'OK' if self.csrf else 'missing'}"
+            f"| sessionid=OK | csrftoken={'OK' if self.csrf else 'missing'} "
+            f"| device={self.android_id}"
         )
 
+        headers = {
+            "User-Agent": ANDROID_UA,
+            "X-IG-App-ID": "567067343352427",
+            "X-IG-Capabilities": "3brTv10C",
+            "X-IG-Connection-Type": "WIFI",
+            "X-IG-App-Locale": "en_US",
+            "X-IG-Device-Locale": "en_US",
+            "X-IG-Mapped-Locale": "en_US",
+            "X-IG-Device-ID": self.device_uuid,
+            "X-IG-Android-ID": self.android_id,
+            "X-Pigeon-Session-Id": self.pigeon_session,
+            "X-IG-WWW-Claim": "0",
+            "X-CSRFToken": self.csrf,
+            "Accept-Language": "en-US",
+            "Accept": "*/*",
+        }
+        if self.cookies.get("mid"):
+            headers["X-MID"] = self.cookies["mid"]
+
+        # default_headers=False strips Chrome UA / sec-ch-ua leaks while keeping clean TLS
         self.session = AsyncSession(
             impersonate="chrome",
+            default_headers=False,
             cookies=self.cookies,
-            headers={
-                "x-csrftoken": self.csrf,
-                "x-ig-app-id": "936619743392459",
-                "x-asbd-id": "359341",
-                "x-ig-www-claim": "0",
-                "x-requested-with": "XMLHttpRequest",
-                "origin": "https://www.instagram.com",
-                "referer": "https://www.instagram.com/",
-                "accept": "*/*",
-                "accept-language": "en-US,en;q=0.9",
-            },
+            headers=headers,
         )
 
     def _sync_state(self, resp):
         new_claim = resp.headers.get("x-ig-set-www-claim")
         if new_claim and new_claim != "0":
-            self.session.headers["x-ig-www-claim"] = new_claim
+            self.session.headers["X-IG-WWW-Claim"] = new_claim
 
         new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
         if new_csrf:
             self.csrf = new_csrf
-            self.session.headers["x-csrftoken"] = new_csrf
-
-    def _switch_to_mobile_ua(self):
-        self.using_mobile_ua = True
-        self.session.headers["user-agent"] = MOBILE_UA
-        self.session.headers["x-ig-app-id"] = "936619743392459"
-        print("[*] Switched to mobile User-Agent for i.instagram.com")
+            self.session.headers["X-CSRFToken"] = new_csrf
 
     def _is_safe(self, resp) -> bool:
         if resp.status_code in (301, 302):
@@ -126,12 +139,16 @@ class InstaBot:
         url = f"{API_BASE}/direct_v2/threads/broadcast/text/"
         payload = {
             "action": "send_item",
+            "is_shh_mode": "0",
+            "send_attribution": "direct_thread",
             "thread_ids": f"[{thread_id}]",
             "text": text,
             "client_context": otid,
             "mutation_token": otid,
-            "is_shh_mode": "0",
-            "send_attribution": "direct_thread",
+            "offline_threading_id": otid,
+            "_uuid": self.device_uuid,
+            "device_id": self.android_id,
+            "nav_chain": "1qT:feed_timeline:1,1qT:direct_inbox:2,1qT:direct_thread:3",
         }
         resp = await self.session.post(url, data=payload, allow_redirects=False)
         self._sync_state(resp)
@@ -139,7 +156,7 @@ class InstaBot:
             if resp.status_code == 200:
                 print(f"[+] Sent to {thread_id}: {text[:50]}")
             else:
-                print(f"[!] Send failed ({resp.status_code}): {resp.text[:200]}")
+                print(f"[!] Send failed ({resp.status_code}): {resp.text[:250]}")
 
     async def sender_worker(self):
         while True:
@@ -168,24 +185,26 @@ class InstaBot:
             await self.send_queue.put((thread_id, "commands: ^ping | ^say <msg> | ^id | ^help"))
 
     async def poll_inbox(self):
-        url = (
-            f"{API_BASE}/direct_v2/inbox/"
-            "?visual_message_return_type=unseen&thread_message_limit=5"
-            "&persistentBadging=true&limit=20"
-        )
+        url = f"{API_BASE}/direct_v2/inbox/"
+        params = {
+            "visual_message_return_type": "unseen",
+            "thread_message_limit": "5",
+            "persistentBadging": "true",
+            "limit": "20",
+            "is_prefetching": "false",
+        }
+        error_streak = 0
+
         while not self.circuit_open:
             try:
-                resp = await self.session.get(url, allow_redirects=False)
+                resp = await self.session.get(url, params=params, allow_redirects=False)
                 self._sync_state(resp)
-
-                if resp.status_code == 400 and "useragent mismatch" in resp.text.lower() and not self.using_mobile_ua:
-                    self._switch_to_mobile_ua()
-                    continue
 
                 if not self._is_safe(resp):
                     break
 
                 if resp.status_code == 200:
+                    error_streak = 0
                     data = resp.json()
                     self._try_resolve_owner(data)
                     threads = data.get("inbox", {}).get("threads", [])
@@ -216,7 +235,11 @@ class InstaBot:
                     if len(self.seen_items) > 2000:
                         self.seen_items = set(list(self.seen_items)[-1000:])
                 else:
+                    error_streak += 1
                     print(f"[!] Inbox status {resp.status_code}: {resp.text[:250]}")
+                    if error_streak >= 3:
+                        await asyncio.sleep(15)
+                        continue
 
             except Exception as e:
                 print(f"[!] Poll error: {e}")
