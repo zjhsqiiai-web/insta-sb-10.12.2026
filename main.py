@@ -1,10 +1,13 @@
 import asyncio
+import base64
 import hashlib
+import json
 import os
 import random
 import re
 import time
 import uuid
+from urllib.parse import unquote
 from curl_cffi.requests import AsyncSession
 
 # --- SAME 2 ENV VARS IN RAILWAY ---
@@ -14,9 +17,26 @@ PREFIX = "^"
 
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
-    "Instagram 449.0.0.48.84 Android (33/13; 480dpi; 1080x2400; "
+    "Instagram 449.0.0.52.84 Android (33/13; 480dpi; 1080x2400; "
     "Samsung; SM-S918B; dm3q; qcom; en_US; 658957819)"
 )
+
+INBOX_PARAM_PROFILES = [
+    {
+        "visual_message_return_type": "unseen",
+        "thread_message_limit": "5",
+        "persistentBadging": "true",
+        "limit": "20",
+        "folder": "0",
+        "is_prefetching": "false",
+    },
+    {
+        "limit": "10",
+        "thread_message_limit": "5",
+        "folder": "0",
+    },
+    {},
+]
 
 
 def parse_cookies(raw: str) -> dict:
@@ -39,34 +59,48 @@ def generate_otid() -> str:
 class InstaBot:
     def __init__(self):
         self.cookies = parse_cookies(RAW_COOKIE)
+        raw_sid = self.cookies.get("sessionid", "")
+        if not raw_sid:
+            raise RuntimeError("IG_COOKIE is missing 'sessionid'. Check your Railway variable.")
+
+        # Chrome cookies URL-encode ':' as '%3A'; mobile Bearer IGT:2 requires decoded sessionid
+        self.sessionid = unquote(raw_sid)
+        self.bot_id = self.cookies.get("ds_user_id") or self.sessionid.split(":")[0]
         self.csrf = self.cookies.get("csrftoken", "")
-        self.bot_id = self.cookies.get("ds_user_id", "")
+        self.mid = self.cookies.get("mid", "")
         self.owner_username = OWNER.lower()
         self.owner_id: str | None = OWNER if OWNER.isdigit() else None
         self.seen_items: set[str] = set()
         self.initialized = False
         self.circuit_open = False
+        self.inbox_params: dict | None = None
         self.send_queue: asyncio.Queue = asyncio.Queue()
 
-        if not self.cookies.get("sessionid"):
-            raise RuntimeError("IG_COOKIE is missing 'sessionid'. Check your Railway variable.")
+        # Build Instagram mobile Authorization: Bearer IGT:2:<base64>
+        auth_payload = json.dumps(
+            {"ds_user_id": self.bot_id, "sessionid": self.sessionid},
+            separators=(",", ":"),
+        )
+        self.auth_header = "Bearer IGT:2:" + base64.b64encode(auth_payload.encode()).decode()
 
-        # Stable device IDs tied to this account so redeploys look like the same phone
-        seed = self.bot_id or self.cookies["sessionid"][:16]
+        # Stable device fingerprint tied to this account
+        seed = self.bot_id or self.sessionid[:16]
         self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ig-dev-{seed}"))
         self.android_id = "android-" + hashlib.md5(seed.encode()).hexdigest()[:16]
         self.pigeon_session = f"UFS-{uuid.uuid4()}-0"
 
         print(
-            f"[*] Loaded cookie | ds_user_id={self.bot_id or 'missing'} "
-            f"| sessionid=OK | csrftoken={'OK' if self.csrf else 'missing'} "
+            f"[*] Loaded session | ds_user_id={self.bot_id} "
+            f"| auth=IGT:2 | csrftoken={'OK' if self.csrf else 'missing'} "
             f"| device={self.android_id}"
         )
 
         headers = {
             "User-Agent": ANDROID_UA,
+            "Authorization": self.auth_header,
+            "IG-U-DS-USER-ID": self.bot_id,
             "X-IG-App-ID": "567067343352427",
-            "X-IG-Capabilities": "3brTv10C",
+            "X-IG-Capabilities": "3brTv10=",
             "X-IG-Connection-Type": "WIFI",
             "X-IG-App-Locale": "en_US",
             "X-IG-Device-Locale": "en_US",
@@ -79,14 +113,13 @@ class InstaBot:
             "Accept-Language": "en-US",
             "Accept": "*/*",
         }
-        if self.cookies.get("mid"):
-            headers["X-MID"] = self.cookies["mid"]
+        if self.mid:
+            headers["X-MID"] = self.mid
 
-        # default_headers=False strips Chrome UA / sec-ch-ua leaks while keeping clean TLS
+        # No Web cookies attached — mobile endpoint authenticates cleanly via Bearer IGT:2
         self.session = AsyncSession(
             impersonate="chrome",
             default_headers=False,
-            cookies=self.cookies,
             headers=headers,
         )
 
@@ -103,7 +136,7 @@ class InstaBot:
     def _is_safe(self, resp) -> bool:
         if resp.status_code in (301, 302):
             self.circuit_open = True
-            print(f"[!] Session redirected ({resp.status_code}) -> {resp.headers.get('location')}. Refresh IG_COOKIE.")
+            print(f"[!] Redirect ({resp.status_code}) -> {resp.headers.get('location')}. Refresh IG_COOKIE.")
             return False
 
         body = resp.text.lower()
@@ -129,6 +162,75 @@ class InstaBot:
                     self.owner_id = str(user.get("pk") or user.get("pk_id") or user.get("id"))
                     print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
                     return
+
+    async def bootstrap(self) -> bool:
+        # 1) Verify mobile session auth
+        me_resp = await self.session.get(
+            f"{API_BASE}/accounts/current_user/",
+            params={"edit": "true"},
+            allow_redirects=False,
+        )
+        self._sync_state(me_resp)
+        if not self._is_safe(me_resp):
+            return False
+
+        if me_resp.status_code == 200:
+            uname = me_resp.json().get("user", {}).get("username", "unknown")
+            print(f"[*] Mobile auth verified as @{uname}")
+        else:
+            print(f"[!] current_user check ({me_resp.status_code}): {me_resp.text[:200]}")
+
+        # 2) Find working inbox query profile
+        url = f"{API_BASE}/direct_v2/inbox/"
+        for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
+            resp = await self.session.get(url, params=params, allow_redirects=False)
+            self._sync_state(resp)
+            if not self._is_safe(resp):
+                return False
+
+            if resp.status_code == 200:
+                self.inbox_params = params
+                print(f"[*] Inbox connected (profile #{idx})")
+                self._process_inbox_payload(resp.json())
+                return True
+
+            print(f"[!] Inbox profile #{idx} failed ({resp.status_code}): {resp.text[:220]}")
+            await asyncio.sleep(1.0)
+
+        print("[!] All inbox profiles failed. Halting to avoid spam.")
+        return False
+
+    def _process_inbox_payload(self, data: dict) -> list[tuple[str, str]]:
+        self._try_resolve_owner(data)
+        threads = data.get("inbox", {}).get("threads", [])
+        queued_cmds: list[tuple[str, str]] = []
+
+        for thread in threads:
+            tid = str(thread["thread_id"])
+            for item in reversed(thread.get("items", [])):
+                item_id = item.get("item_id")
+                if not item_id or item_id in self.seen_items:
+                    continue
+
+                self.seen_items.add(item_id)
+                if not self.initialized:
+                    continue
+
+                sender_id = str(item.get("user_id", ""))
+                text = item.get("text", "")
+
+                if self.owner_id and sender_id == self.owner_id and isinstance(text, str) and text.startswith(PREFIX):
+                    queued_cmds.append((tid, text))
+
+        if not self.initialized:
+            self.initialized = True
+            status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username} in inbox"
+            print(f"[*] Bot online (ID: {self.bot_id}) | Threads: {len(threads)} | Owner: {status}")
+
+        if len(self.seen_items) > 2000:
+            self.seen_items = set(list(self.seen_items)[-1000:])
+
+        return queued_cmds
 
     async def send_dm(self, thread_id: str, text: str):
         if self.circuit_open:
@@ -186,74 +288,45 @@ class InstaBot:
 
     async def poll_inbox(self):
         url = f"{API_BASE}/direct_v2/inbox/"
-        params = {
-            "visual_message_return_type": "unseen",
-            "thread_message_limit": "5",
-            "persistentBadging": "true",
-            "limit": "20",
-            "is_prefetching": "false",
-        }
         error_streak = 0
 
         while not self.circuit_open:
             try:
-                resp = await self.session.get(url, params=params, allow_redirects=False)
+                resp = await self.session.get(url, params=self.inbox_params, allow_redirects=False)
                 self._sync_state(resp)
-
                 if not self._is_safe(resp):
                     break
 
                 if resp.status_code == 200:
                     error_streak = 0
-                    data = resp.json()
-                    self._try_resolve_owner(data)
-                    threads = data.get("inbox", {}).get("threads", [])
-
-                    for thread in threads:
-                        tid = str(thread["thread_id"])
-                        for item in reversed(thread.get("items", [])):
-                            item_id = item.get("item_id")
-                            if not item_id or item_id in self.seen_items:
-                                continue
-
-                            self.seen_items.add(item_id)
-                            if not self.initialized:
-                                continue
-
-                            sender_id = str(item.get("user_id", ""))
-                            text = item.get("text", "")
-
-                            if self.owner_id and sender_id == self.owner_id and isinstance(text, str) and text.startswith(PREFIX):
-                                print(f"[CMD] {text} (thread {tid})")
-                                await self.handle_command(tid, text)
-
-                    if not self.initialized:
-                        self.initialized = True
-                        status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username} in inbox"
-                        print(f"[*] Bot online (ID: {self.bot_id}) | Threads: {len(threads)} | Owner: {status}")
-
-                    if len(self.seen_items) > 2000:
-                        self.seen_items = set(list(self.seen_items)[-1000:])
+                    cmds = self._process_inbox_payload(resp.json())
+                    for tid, text in cmds:
+                        print(f"[CMD] {text} (thread {tid})")
+                        await self.handle_command(tid, text)
                 else:
                     error_streak += 1
                     print(f"[!] Inbox status {resp.status_code}: {resp.text[:250]}")
                     if error_streak >= 3:
                         await asyncio.sleep(15)
                         continue
-
             except Exception as e:
                 print(f"[!] Poll error: {e}")
 
             await asyncio.sleep(random.uniform(2.5, 4.5))
 
-        print("[!] Worker halted cleanly. Fix issue above and redeploy.")
+        print("[!] Worker halted cleanly.")
 
     async def run(self):
-        worker = asyncio.create_task(self.sender_worker())
         try:
-            await self.poll_inbox()
+            ok = await self.bootstrap()
+            if not ok:
+                return
+            worker = asyncio.create_task(self.sender_worker())
+            try:
+                await self.poll_inbox()
+            finally:
+                worker.cancel()
         finally:
-            worker.cancel()
             await self.session.close()
 
 
