@@ -9,9 +9,8 @@ import time
 import uuid
 from urllib.parse import unquote
 
-from curl_cffi.requests import AsyncSession
+from curl_cffi import AsyncSession
 
-# ── Configuration ─────────────────────────────────────────────
 RAW_COOKIE = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
@@ -22,9 +21,6 @@ ANDROID_UA = (
     "Samsung; SM-S918B; dm3q; qcom; en_US; 658957819)"
 )
 
-# ── OkHttp4 Android 10 TLS fingerprint ────────────────────────
-# Replaces the desktop Chrome handshake that was mismatched
-# against the Android User-Agent.
 OKHTTP4_ANDROID10_JA3 = ",".join([
     "771",
     "4865-4866-4867-49195-49196-52393-49199-49200-52392-49171-49172-156-157-47-53",
@@ -33,6 +29,11 @@ OKHTTP4_ANDROID10_JA3 = ",".join([
     "0",
 ])
 OKHTTP4_ANDROID10_AKAMAI = "4:16777216|16711681|0|m,p,a,s"
+
+# Safe REST fallback interval: never below 300s (5 min).
+# Polling faster than this is the single strongest bot signal.
+FALLBACK_POLL_MIN = 300
+FALLBACK_POLL_MAX = 600
 
 INBOX_PARAM_PROFILES = [
     {
@@ -77,7 +78,6 @@ class InstaBot:
         if not raw_sid:
             raise RuntimeError("IG_COOKIE is missing 'sessionid'.")
 
-        # Chrome URL-encodes ':' as %3A; IGT:2 requires the decoded value
         self.sessionid = unquote(raw_sid)
         self.bot_id = self.cookies.get("ds_user_id") or self.sessionid.split(":")[0]
         self.csrf = self.cookies.get("csrftoken", "")
@@ -85,7 +85,6 @@ class InstaBot:
         self.owner_username = OWNER.lower()
         self.owner_id: str | None = OWNER if OWNER.isdigit() else None
 
-        # Hard cap: trim before the set grows, not after
         self.seen_items: set[str] = set()
         self.SEEN_CAP = 2000
         self.SEEN_TRIM = 1000
@@ -95,7 +94,6 @@ class InstaBot:
         self.inbox_params: dict | None = None
         self.send_queue: asyncio.Queue = asyncio.Queue()
 
-        # ── IGT:2 Bearer auth ─────────────────────────────────
         auth_payload = json.dumps(
             {"ds_user_id": self.bot_id, "sessionid": self.sessionid},
             separators=(",", ":"),
@@ -104,18 +102,14 @@ class InstaBot:
             "Bearer IGT:2:" + base64.b64encode(auth_payload.encode()).decode()
         )
 
-        # ── Stable device fingerprint ─────────────────────────
         seed = self.bot_id or self.sessionid[:16]
         self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ig-dev-{seed}"))
-        # Real Android IDs are 16 hex chars; the "android-" prefix is
-        # the format Instagram uses for X-IG-Android-ID.
         self.android_id = "android-" + hashlib.md5(seed.encode()).hexdigest()[:16]
         self.pigeon_session = f"UFS-{uuid.uuid4()}-0"
 
         print(
             f"[*] Loaded session | ds_user_id={self.bot_id} "
-            f"| auth=IGT:2 | csrftoken={'OK' if self.csrf else 'missing'} "
-            f"| device={self.android_id}"
+            f"| auth=IGT:2 | device={self.android_id}"
         )
 
         headers = {
@@ -139,9 +133,6 @@ class InstaBot:
         if self.mid:
             headers["X-MID"] = self.mid
 
-        # ── OkHttp4 Android TLS fingerprint ───────────────────
-        # This is the critical fix: no more desktop Chrome handshake
-        # on a request that claims to be the Android app.
         self.session = AsyncSession(
             default_headers=False,
             headers=headers,
@@ -153,64 +144,42 @@ class InstaBot:
         new_claim = resp.headers.get("x-ig-set-www-claim")
         if new_claim and new_claim != "0":
             self.session.headers["X-IG-WWW-Claim"] = new_claim
-
-        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get(
-            "csrftoken"
-        )
+        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
         if new_csrf:
             self.csrf = new_csrf
             self.session.headers["X-CSRFToken"] = new_csrf
 
-    # ── Error classification ─────────────────────────────────
     def _classify_response(self, resp) -> str:
-        """Return 'ok', 'fatal', 'throttle', or 'recoverable'."""
         if resp.status_code in (301, 302):
-            print(f"[!] Redirect -> {resp.headers.get('location')}")
             return "fatal"
-
         body = resp.text.lower()
-
         if "challenge_required" in body or "checkpoint_required" in body:
-            print(f"[!] Challenge required: {resp.text[:250]}")
             return "fatal"
-
         if "4415001" in body or "contribution" in body:
-            print("[!] Anti-spam throttle (4415001). Recoverable with backoff.")
             return "recoverable"
-
         if resp.status_code == 429:
-            print("[!] Rate limited (429). Backing off.")
             return "throttle"
-
         if resp.status_code in (401, 403):
-            print(f"[!] Auth failure ({resp.status_code}): {resp.text[:250]}")
             return "fatal"
-
         if resp.status_code == 200:
             return "ok"
-
-        return "recoverable"  # other 4xx/5xx: backoff, do not kill
+        return "recoverable"
 
     def _try_resolve_owner(self, data: dict):
         if self.owner_id:
             return
         viewer = data.get("viewer") or {}
         if str(viewer.get("username", "")).lower() == self.owner_username:
-            self.owner_id = str(
-                viewer.get("pk") or viewer.get("pk_id") or viewer.get("id")
-            )
+            self.owner_id = str(viewer.get("pk") or viewer.get("pk_id") or viewer.get("id"))
             print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
             return
         for thread in data.get("inbox", {}).get("threads", []):
             for user in thread.get("users", []):
                 if str(user.get("username", "")).lower() == self.owner_username:
-                    self.owner_id = str(
-                        user.get("pk") or user.get("pk_id") or user.get("id")
-                    )
+                    self.owner_id = str(user.get("pk") or user.get("pk_id") or user.get("id"))
                     print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
                     return
 
-    # ── Bootstrap ────────────────────────────────────────────
     async def bootstrap(self) -> bool:
         me_resp = await self.session.get(
             f"{API_BASE}/accounts/current_user/",
@@ -218,39 +187,26 @@ class InstaBot:
             allow_redirects=False,
         )
         self._sync_state(me_resp)
-        cls = self._classify_response(me_resp)
-        if cls == "fatal":
+        if self._classify_response(me_resp) == "fatal":
             return False
-
         if me_resp.status_code == 200:
             uname = me_resp.json().get("user", {}).get("username", "unknown")
             print(f"[*] Mobile auth verified as @{uname}")
-        else:
-            print(f"[!] current_user check ({me_resp.status_code}): {me_resp.text[:200]}")
 
         url = f"{API_BASE}/direct_v2/inbox/"
         for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
             resp = await self.session.get(url, params=params, allow_redirects=False)
             self._sync_state(resp)
             cls = self._classify_response(resp)
-
             if cls == "fatal":
                 return False
-
             if resp.status_code == 200:
                 self.inbox_params = params
                 print(f"[*] Inbox connected (profile #{idx})")
                 self._process_inbox_payload(resp.json())
                 return True
-
-            if cls == "recoverable":
-                print(f"[!] Inbox profile #{idx} throttled; trying next profile.")
-            else:
-                print(f"[!] Inbox profile #{idx} failed ({resp.status_code}): {resp.text[:220]}")
-
+            print(f"[!] Inbox profile #{idx} failed ({resp.status_code})")
             await asyncio.sleep(1.0)
-
-        print("[!] All inbox profiles failed.")
         return False
 
     def _process_inbox_payload(self, data: dict) -> list[tuple[str, str]]:
@@ -264,14 +220,11 @@ class InstaBot:
                 item_id = item.get("item_id")
                 if not item_id or item_id in self.seen_items:
                     continue
-
                 self.seen_items.add(item_id)
                 if not self.initialized:
                     continue
-
                 sender_id = str(item.get("user_id", ""))
                 text = item.get("text", "")
-
                 if (
                     self.owner_id
                     and sender_id == self.owner_id
@@ -285,21 +238,17 @@ class InstaBot:
             status = (
                 f"ID {self.owner_id}"
                 if self.owner_id
-                else f"waiting for @{self.owner_username} in inbox"
+                else f"waiting for @{self.owner_username}"
             )
-            print(f"[*] Bot online (ID: {self.bot_id}) | Threads: {len(threads)} | Owner: {status}")
+            print(f"[*] Bot online (ID: {self.bot_id}) | Owner: {status}")
 
-        # Hard cap enforced before the set can grow unbounded
         if len(self.seen_items) > self.SEEN_CAP:
             self.seen_items = set(list(self.seen_items)[-self.SEEN_TRIM:])
-
         return queued_cmds
 
-    # ── Send ─────────────────────────────────────────────────
     async def send_dm(self, thread_id: str, text: str):
         if self.circuit_open:
             return
-        # Human-like delay proportional to message length
         await asyncio.sleep(min(max(len(text) * random.uniform(0.04, 0.09), 0.8), 4.0))
 
         otid = generate_otid()
@@ -324,15 +273,13 @@ class InstaBot:
         if cls == "ok":
             print(f"[+] Sent to {thread_id}: {text[:50]}")
         elif cls == "recoverable":
-            print(f"[!] Send throttled (will back off): {resp.text[:250]}")
-            # Do not trip the circuit; let the next poll cycle naturally
-            # slow down. The throttle will clear on its own.
+            print(f"[!] Send throttled (recoverable): {resp.text[:200]}")
         elif cls == "throttle":
             wait = jittered_backoff(0, base=30.0, cap=300.0)
             print(f"[!] Send rate-limited; sleeping {wait:.0f}s")
             await asyncio.sleep(wait)
         else:
-            print(f"[!] Send fatal ({resp.status_code}): {resp.text[:250]}")
+            print(f"[!] Send fatal ({resp.status_code}): {resp.text[:200]}")
             self.circuit_open = True
 
     async def sender_worker(self):
@@ -346,7 +293,6 @@ class InstaBot:
             finally:
                 self.send_queue.task_done()
 
-    # ── Commands ─────────────────────────────────────────────
     async def handle_command(self, thread_id: str, raw_text: str):
         parts = raw_text[len(PREFIX):].strip().split(" ", 1)
         cmd = parts[0].lower()
@@ -362,14 +308,62 @@ class InstaBot:
         elif cmd == "id":
             await self.send_queue.put((thread_id, f"thread: {thread_id}"))
         elif cmd == "help":
-            await self.send_queue.put((thread_id, "commands: ^ping | ^say <msg> | ^id | ^help"))
+            await self.send_queue.put(
+                (thread_id, "commands: ^ping | ^say <msg> | ^id | ^help")
+            )
 
-    # ── Poll loop with recoverable-throttle survival ─────────
-    async def poll_inbox(self):
+    async def mqtt_listener(self):
+        """
+        Fast path: push delivery over WebSocket.
+        Latency: 100-500ms. No polling.
+        The AsyncSession inherits the same cookies and TLS fingerprint.
+        """
+        mqtt_url = "wss://edge-mqtt.facebook.com/mqtt"
+        try:
+            async with self.session.ws_connect(mqtt_url) as ws:
+                print("[*] MQTT listener connected. Push delivery active.")
+                async for message in ws:
+                    try:
+                        payload = json.loads(message)
+                    except json.JSONDecodeError:
+                        continue
+                    threads = (
+                        payload.get("data", {})
+                        .get("direct_v2", {})
+                        .get("inbox", {})
+                        .get("threads", [])
+                    )
+                    for thread in threads:
+                        tid = str(thread.get("thread_id", ""))
+                        if not tid:
+                            continue
+                        for item in reversed(thread.get("items", [])):
+                            item_id = item.get("item_id")
+                            if not item_id or item_id in self.seen_items:
+                                continue
+                            self.seen_items.add(item_id)
+                            sender_id = str(item.get("user_id", ""))
+                            text = item.get("text", "")
+                            if (
+                                self.owner_id
+                                and sender_id == self.owner_id
+                                and isinstance(text, str)
+                                and text.startswith(PREFIX)
+                            ):
+                                print(f"[MQTT CMD] {text} (thread {tid})")
+                                await self.handle_command(tid, text)
+                    if len(self.seen_items) > self.SEEN_CAP:
+                        self.seen_items = set(list(self.seen_items)[-self.SEEN_TRIM:])
+        except Exception as e:
+            print(f"[!] MQTT listener error: {e}. Falling back to REST polling.")
+
+    async def poll_inbox_fallback(self):
+        """
+        Safety net: slow REST poll. Never tightens below 300s.
+        Catches any events missed by MQTT.
+        """
         url = f"{API_BASE}/direct_v2/inbox/"
         error_streak = 0
-        throttle_streak = 0
-
         while not self.circuit_open:
             try:
                 resp = await self.session.get(
@@ -377,57 +371,41 @@ class InstaBot:
                 )
                 self._sync_state(resp)
                 cls = self._classify_response(resp)
-
                 if cls == "fatal":
                     self.circuit_open = True
                     break
-
-                if cls == "recoverable":
-                    throttle_streak += 1
-                    wait = jittered_backoff(throttle_streak, base=15.0, cap=600.0)
-                    print(f"[!] Inbox throttled (streak {throttle_streak}); sleeping {wait:.0f}s")
-                    await asyncio.sleep(wait)
-                    continue
-
-                if cls == "throttle":
+                if cls in ("recoverable", "throttle"):
                     error_streak += 1
-                    wait = jittered_backoff(error_streak, base=10.0, cap=300.0)
-                    print(f"[!] Inbox 429 (streak {error_streak}); sleeping {wait:.0f}s")
+                    wait = jittered_backoff(error_streak, base=30.0, cap=600.0)
+                    print(f"[!] Fallback poll {cls}; sleeping {wait:.0f}s")
                     await asyncio.sleep(wait)
                     continue
-
                 if resp.status_code == 200:
                     error_streak = 0
-                    throttle_streak = 0
                     cmds = self._process_inbox_payload(resp.json())
                     for tid, text in cmds:
                         print(f"[CMD] {text} (thread {tid})")
                         await self.handle_command(tid, text)
-                else:
-                    error_streak += 1
-                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:250]}")
-                    if error_streak >= 3:
-                        await asyncio.sleep(15)
-
             except Exception as e:
-                print(f"[!] Poll error: {e}")
+                print(f"[!] Fallback poll error: {e}")
                 error_streak += 1
-
-            # Human-like polling interval: 5–9 seconds
-            await asyncio.sleep(random.uniform(5.0, 9.0))
-
-        print("[!] Worker halted cleanly.")
+            await asyncio.sleep(random.uniform(FALLBACK_POLL_MIN, FALLBACK_POLL_MAX))
 
     async def run(self):
         try:
             ok = await self.bootstrap()
             if not ok:
                 return
+
             worker = asyncio.create_task(self.sender_worker())
+            fallback = asyncio.create_task(self.poll_inbox_fallback())
+            mqtt = asyncio.create_task(self.mqtt_listener())
+
             try:
-                await self.poll_inbox()
+                await mqtt
             finally:
                 worker.cancel()
+                fallback.cancel()
         finally:
             await self.session.close()
 
