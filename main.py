@@ -12,11 +12,12 @@ from urllib.parse import unquote
 from curl_cffi.requests import AsyncSession
 
 # --- SAME 2 ENV VARS IN RAILWAY ---
-# Tip: For multi-account turbo, separate multiple cookies with ||| in IG_COOKIE
+# Supports: single cookie, comma-separated session IDs (session1, session2, session3),
+# newline-separated sessions, or full cookies separated by |||
 RAW_COOKIES = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
-CONCURRENCY = 4  # Max simultaneous in-flight HTTP/2 sends per account
+CONCURRENCY = 4  # Max simultaneous in-flight HTTP/2 requests per account
 
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
@@ -44,10 +45,38 @@ INBOX_PARAM_PROFILES = [
 ]
 
 
+def split_sessions(raw: str) -> list[str]:
+    raw = raw.strip()
+    if not raw:
+        return []
+    if "|||" in raw:
+        return [c.strip() for c in raw.split("|||") if c.strip()]
+
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) > 1:
+        out = []
+        for line in lines:
+            if ";" not in line and "," in line:
+                out.extend(p.strip() for p in line.split(",") if p.strip())
+            else:
+                out.append(line)
+        return out
+
+    # Single line: raw session1, session2, session3 OR multiple full cookies
+    if ";" not in raw or raw.count("sessionid=") > 1:
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return [raw]
+
+
 def parse_cookies(raw: str) -> dict:
     cleaned = raw.strip().strip('"').strip("'")
     cleaned = re.sub(r"^cookie\s*:\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = cleaned.replace("\r", "").replace("\n", "")
+
+    # Allow raw sessionid directly (e.g. 41189314550%3Af0s2...)
+    if "=" not in cleaned:
+        return {"sessionid": cleaned} if cleaned else {}
+
     cookies = {}
     for part in cleaned.split(";"):
         if "=" in part:
@@ -78,13 +107,18 @@ def build_cs_variants(base_text: str, max_chars: int = 900, max_lines: int = 15)
     return variants
 
 
+def build_gcnc_variants(base_name: str, max_chars: int = 95) -> list[str]:
+    """Pre-builds all GC title variants with rotating trailing emojis."""
+    return [f"{base_name} - {emoji}"[:max_chars] for emoji in EMOJIS]
+
+
 class IGAccount:
     def __init__(self, raw_cookie: str, index: int):
         self.index = index
         self.cookies = parse_cookies(raw_cookie)
         raw_sid = self.cookies.get("sessionid", "")
         if not raw_sid:
-            raise RuntimeError(f"Cookie #{index} is missing 'sessionid'.")
+            raise RuntimeError(f"Session #{index} is missing 'sessionid'.")
 
         self.sessionid = unquote(raw_sid)
         self.bot_id = self.cookies.get("ds_user_id") or self.sessionid.split(":")[0]
@@ -146,7 +180,7 @@ class IGAccount:
     def check_response(self, resp) -> str:
         if resp.status_code in (301, 302):
             self.circuit_open = True
-            print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh cookie.")
+            print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh session.")
             return "fatal"
 
         body = resp.text.lower()
@@ -204,10 +238,39 @@ class IGAccount:
             print(f"[ACC#{self.index}!] Net error: {e}")
             return "error"
 
+    async def update_title(self, thread_id: str, title: str) -> str:
+        if self.circuit_open:
+            return "fatal"
+        if time.monotonic() < self.cooldown_until:
+            return "ratelimit"
+
+        payload = {
+            "title": title,
+            "_uuid": self.device_uuid,
+        }
+        if self.csrf:
+            payload["_csrftoken"] = self.csrf
+
+        try:
+            resp = await self.session.post(
+                f"{API_BASE}/direct_v2/threads/{thread_id}/update_title/",
+                data=payload,
+                allow_redirects=False,
+            )
+            self.sync_state(resp)
+            state = self.check_response(resp)
+            if state == "ok" and resp.status_code != 200:
+                print(f"[ACC#{self.index}!] Title {resp.status_code}: {resp.text[:160]}")
+                return "error"
+            return state
+        except Exception as e:
+            print(f"[ACC#{self.index}!] Net error: {e}")
+            return "error"
+
 
 class InstaBot:
     def __init__(self):
-        chunks = [c.strip() for c in RAW_COOKIES.split("|||") if c.strip()]
+        chunks = split_sessions(RAW_COOKIES)
         if not chunks:
             raise RuntimeError("IG_COOKIE is empty.")
 
@@ -221,8 +284,9 @@ class InstaBot:
         self.initialized = False
         self.inbox_params: dict | None = None
 
-        # Active ^cs controller tasks per thread
+        # Independent task maps so ^cs and ^gcnc run in parallel
         self.cs_tasks: dict[str, list[asyncio.Task]] = {}
+        self.gcnc_tasks: dict[str, list[asyncio.Task]] = {}
 
         print(f"[*] Loaded {len(self.accounts)} account(s) | Primary ID: {self.primary.bot_id}")
 
@@ -319,12 +383,24 @@ class InstaBot:
         print(f"[*] Stopped ^cs in thread {thread_id}")
         return True
 
-    def _cancel_all_cs(self):
+    def _stop_gcnc(self, thread_id: str) -> bool:
+        tasks = self.gcnc_tasks.pop(thread_id, None)
+        if not tasks:
+            return False
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        print(f"[*] Stopped ^gcnc in thread {thread_id}")
+        return True
+
+    def _cancel_all(self):
         for tid in list(self.cs_tasks.keys()):
             self._stop_cs(tid)
+        for tid in list(self.gcnc_tasks.keys()):
+            self._stop_gcnc(tid)
 
     async def _account_cs_loop(self, acc: IGAccount, thread_id: str, variants: list[str], delay: float):
-        """Pipelined HTTP/2 spam worker with bounded concurrency (zero RTT stall, zero OOM)."""
+        """Pipelined HTTP/2 spam worker with bounded concurrency."""
         sem = asyncio.Semaphore(CONCURRENCY)
         inflight: set[asyncio.Task] = set()
         pool = list(range(len(variants)))
@@ -361,7 +437,6 @@ class InstaBot:
                 t.add_done_callback(inflight.discard)
 
                 if delay > 0:
-                    # Proportional micro-jitter (~10%) so 0.1s stays ~0.1s
                     await asyncio.sleep(delay + random.uniform(0, delay * 0.12))
                 else:
                     await asyncio.sleep(0)
@@ -370,6 +445,66 @@ class InstaBot:
                 if not t.done():
                     t.cancel()
             raise
+
+    async def _account_gcnc_loop(self, acc: IGAccount, thread_id: str, variants: list[str], delay: float):
+        """Pipelined HTTP/2 GC title changer running parallel to ^cs."""
+        sem = asyncio.Semaphore(CONCURRENCY)
+        inflight: set[asyncio.Task] = set()
+        pool = list(range(len(variants)))
+        random.shuffle(pool)
+        idx = 0
+        last_variant = -1
+
+        async def _fire(title: str):
+            try:
+                await acc.update_title(thread_id, title)
+            finally:
+                sem.release()
+
+        try:
+            while not acc.circuit_open:
+                now = time.monotonic()
+                if now < acc.cooldown_until:
+                    await asyncio.sleep(acc.cooldown_until - now)
+                    continue
+
+                if idx >= len(pool):
+                    random.shuffle(pool)
+                    if pool[0] == last_variant:
+                        pool[0], pool[-1] = pool[-1], pool[0]
+                    idx = 0
+
+                v_idx = pool[idx]
+                idx += 1
+                last_variant = v_idx
+
+                await sem.acquire()
+                t = asyncio.create_task(_fire(variants[v_idx]))
+                inflight.add(t)
+                t.add_done_callback(inflight.discard)
+
+                if delay > 0:
+                    await asyncio.sleep(delay + random.uniform(0, delay * 0.12))
+                else:
+                    await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            for t in list(inflight):
+                if not t.done():
+                    t.cancel()
+            raise
+
+    @staticmethod
+    def _parse_text_and_delay(args: str, default_delay: float = 0.25) -> tuple[str, float]:
+        delay = default_delay
+        text = args
+        split_tail = args.rsplit(" ", 1)
+        if len(split_tail) == 2:
+            try:
+                delay = max(float(split_tail[1]), 0.0)
+                text = split_tail[0].strip()
+            except ValueError:
+                pass
+        return text, delay
 
     async def handle_command(self, thread_id: str, raw_text: str):
         parts = raw_text[len(PREFIX):].strip().split(" ", 1)
@@ -386,21 +521,12 @@ class InstaBot:
         elif cmd == "help":
             await self.primary.send_dm(
                 thread_id,
-                "commands: ^cs <msg> <sec> | ^uncs / ^stop | ^stopall | ^say <msg> | ^ping | ^id",
+                "commands: ^cs <msg> <sec> | ^uncs | ^gcnc <name> <sec> | ^ungcnc | ^stop | ^stopall | ^say <msg> | ^ping | ^id",
             )
         elif cmd == "cs":
             if not args:
                 return
-            delay = 0.25
-            msg_text = args
-            split_tail = args.rsplit(" ", 1)
-            if len(split_tail) == 2:
-                try:
-                    delay = max(float(split_tail[1]), 0.0)
-                    msg_text = split_tail[0].strip()
-                except ValueError:
-                    pass
-
+            msg_text, delay = self._parse_text_and_delay(args, 0.25)
             if not msg_text:
                 return
 
@@ -412,10 +538,30 @@ class InstaBot:
                 asyncio.create_task(self._account_cs_loop(acc, thread_id, variants, delay))
                 for acc in active_accs
             ]
-        elif cmd in ("uncs", "stop"):
+        elif cmd == "uncs":
             self._stop_cs(thread_id)
+        elif cmd == "gcnc":
+            if not args:
+                return
+            gc_name, delay = self._parse_text_and_delay(args, 1.0)
+            if not gc_name:
+                return
+
+            self._stop_gcnc(thread_id)
+            variants = build_gcnc_variants(gc_name)
+            active_accs = [a for a in self.accounts if not a.circuit_open]
+            print(f"[*] ^gcnc START ({thread_id[-6:]}) | accs={len(active_accs)} | delay={delay}s | '{gc_name}'")
+            self.gcnc_tasks[thread_id] = [
+                asyncio.create_task(self._account_gcnc_loop(acc, thread_id, variants, delay))
+                for acc in active_accs
+            ]
+        elif cmd == "ungcnc":
+            self._stop_gcnc(thread_id)
+        elif cmd == "stop":
+            self._stop_cs(thread_id)
+            self._stop_gcnc(thread_id)
         elif cmd == "stopall":
-            self._cancel_all_cs()
+            self._cancel_all()
 
     async def poll_inbox(self):
         url = f"{API_BASE}/direct_v2/inbox/"
@@ -454,7 +600,7 @@ class InstaBot:
 
             await asyncio.sleep(random.uniform(0.8, 1.3))
 
-        self._cancel_all_cs()
+        self._cancel_all()
         print("[!] Worker halted cleanly.")
 
     async def run(self):
@@ -464,7 +610,7 @@ class InstaBot:
                 return
             await self.poll_inbox()
         finally:
-            self._cancel_all_cs()
+            self._cancel_all()
             for acc in self.accounts:
                 await acc.session.close()
 
