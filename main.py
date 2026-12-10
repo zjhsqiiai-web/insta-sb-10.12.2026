@@ -12,9 +12,11 @@ from urllib.parse import unquote
 from curl_cffi.requests import AsyncSession
 
 # --- SAME 2 ENV VARS IN RAILWAY ---
-RAW_COOKIE = os.environ["IG_COOKIE"]
+# Tip: For multi-account turbo, separate multiple cookies with ||| in IG_COOKIE
+RAW_COOKIES = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
+CONCURRENCY = 4  # Max simultaneous in-flight HTTP/2 sends per account
 
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
@@ -37,11 +39,7 @@ INBOX_PARAM_PROFILES = [
         "folder": "0",
         "is_prefetching": "false",
     },
-    {
-        "limit": "10",
-        "thread_message_limit": "3",
-        "folder": "0",
-    },
+    {"limit": "10", "thread_message_limit": "3", "folder": "0"},
     {},
 ]
 
@@ -63,45 +61,39 @@ def generate_otid() -> str:
     return str((int(time.time() * 1000) << 22) | random.getrandbits(22))
 
 
-def build_cs_message(base_text: str, emoji: str, max_chars: int = 900, max_lines: int = 15) -> str:
-    """Repeats text with a blank line between each line and the same trailing emoji."""
-    line = f"{base_text} - {emoji}"
-    lines = []
-    total = 0
-    for _ in range(max_lines):
-        added = len(line) if not lines else len(line) + 2  # "\n\n"
-        if total + added > max_chars:
-            break
-        lines.append(line)
-        total += added
-    return "\n\n".join(lines) if lines else line[:max_chars]
+def build_cs_variants(base_text: str, max_chars: int = 900, max_lines: int = 15) -> list[str]:
+    """Pre-builds all emoji message variants once so the hot loop does zero formatting."""
+    variants = []
+    for emoji in EMOJIS:
+        line = f"{base_text} - {emoji}"
+        lines = []
+        total = 0
+        for _ in range(max_lines):
+            added = len(line) if not lines else len(line) + 2
+            if total + added > max_chars:
+                break
+            lines.append(line)
+            total += added
+        variants.append("\n\n".join(lines) if lines else line[:max_chars])
+    return variants
 
 
-class InstaBot:
-    def __init__(self):
-        self.cookies = parse_cookies(RAW_COOKIE)
+class IGAccount:
+    def __init__(self, raw_cookie: str, index: int):
+        self.index = index
+        self.cookies = parse_cookies(raw_cookie)
         raw_sid = self.cookies.get("sessionid", "")
         if not raw_sid:
-            raise RuntimeError("IG_COOKIE is missing 'sessionid'.")
+            raise RuntimeError(f"Cookie #{index} is missing 'sessionid'.")
 
         self.sessionid = unquote(raw_sid)
         self.bot_id = self.cookies.get("ds_user_id") or self.sessionid.split(":")[0]
         self.csrf = self.cookies.get("csrftoken", "")
         self.mid = self.cookies.get("mid", "")
-        self.owner_username = OWNER.lower()
-        self.owner_id: str | None = OWNER if OWNER.isdigit() else None
 
-        # True FIFO dedup cache so recent IDs never get evicted
-        self.seen_set: set[str] = set()
-        self.seen_order: deque[str] = deque()
-        self.initialized = False
         self.circuit_open = False
         self.cooldown_until = 0.0
-        self.inbox_params: dict | None = None
-
-        # Active ^cs spam tasks per thread + send serialization lock
-        self.cs_tasks: dict[str, asyncio.Task] = {}
-        self.send_lock = asyncio.Lock()
+        self.rl_streak = 0
 
         auth_payload = json.dumps(
             {"ds_user_id": self.bot_id, "sessionid": self.sessionid},
@@ -113,8 +105,6 @@ class InstaBot:
         self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ig-dev-{seed}"))
         self.android_id = "android-" + hashlib.md5(seed.encode()).hexdigest()[:16]
         self.pigeon_session = f"UFS-{uuid.uuid4()}-0"
-
-        print(f"[*] Loaded session | ds_user_id={self.bot_id} | device={self.android_id}")
 
         headers = {
             "User-Agent": ANDROID_UA,
@@ -141,7 +131,100 @@ class InstaBot:
             impersonate="chrome",
             default_headers=False,
             headers=headers,
+            max_clients=20,
         )
+
+    def sync_state(self, resp):
+        new_claim = resp.headers.get("x-ig-set-www-claim")
+        if new_claim and new_claim != "0":
+            self.session.headers["X-IG-WWW-Claim"] = new_claim
+        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
+        if new_csrf:
+            self.csrf = new_csrf
+            self.session.headers["X-CSRFToken"] = new_csrf
+
+    def check_response(self, resp) -> str:
+        if resp.status_code in (301, 302):
+            self.circuit_open = True
+            print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh cookie.")
+            return "fatal"
+
+        body = resp.text.lower()
+        fatal_flags = ("challenge_required", "checkpoint_required", "feedback_required", "login_required")
+        if resp.status_code in (401, 403) or any(f in body for f in fatal_flags):
+            self.circuit_open = True
+            print(f"[ACC#{self.index}!] SAFETY TRIP ({resp.status_code}): {resp.text[:220]}")
+            return "fatal"
+
+        if resp.status_code == 429 or "please wait a few minutes" in body:
+            self.rl_streak += 1
+            wait = min(8.0 * (2 ** (self.rl_streak - 1)), 45.0)
+            self.cooldown_until = time.monotonic() + wait
+            print(f"[ACC#{self.index}!] Soft 429 — adaptive pause {wait:.0f}s")
+            return "ratelimit"
+
+        if resp.status_code == 200:
+            self.rl_streak = 0
+        return "ok"
+
+    async def send_dm(self, thread_id: str, text: str) -> str:
+        if self.circuit_open:
+            return "fatal"
+        if time.monotonic() < self.cooldown_until:
+            return "ratelimit"
+
+        otid = generate_otid()
+        payload = {
+            "action": "send_item",
+            "is_shh_mode": "0",
+            "send_attribution": "direct_thread",
+            "thread_ids": f"[{thread_id}]",
+            "text": text,
+            "client_context": otid,
+            "mutation_token": otid,
+            "offline_threading_id": otid,
+            "_uuid": self.device_uuid,
+            "device_id": self.android_id,
+            "nav_chain": "1qT:feed_timeline:1,1qT:direct_inbox:2,1qT:direct_thread:3",
+        }
+
+        try:
+            resp = await self.session.post(
+                f"{API_BASE}/direct_v2/threads/broadcast/text/",
+                data=payload,
+                allow_redirects=False,
+            )
+            self.sync_state(resp)
+            state = self.check_response(resp)
+            if state == "ok" and resp.status_code != 200:
+                print(f"[ACC#{self.index}!] Send {resp.status_code}: {resp.text[:160]}")
+                return "error"
+            return state
+        except Exception as e:
+            print(f"[ACC#{self.index}!] Net error: {e}")
+            return "error"
+
+
+class InstaBot:
+    def __init__(self):
+        chunks = [c.strip() for c in RAW_COOKIES.split("|||") if c.strip()]
+        if not chunks:
+            raise RuntimeError("IG_COOKIE is empty.")
+
+        self.accounts = [IGAccount(c, i + 1) for i, c in enumerate(chunks)]
+        self.primary = self.accounts[0]
+
+        self.owner_username = OWNER.lower()
+        self.owner_id: str | None = OWNER if OWNER.isdigit() else None
+        self.seen_set: set[str] = set()
+        self.seen_order: deque[str] = deque()
+        self.initialized = False
+        self.inbox_params: dict | None = None
+
+        # Active ^cs controller tasks per thread
+        self.cs_tasks: dict[str, list[asyncio.Task]] = {}
+
+        print(f"[*] Loaded {len(self.accounts)} account(s) | Primary ID: {self.primary.bot_id}")
 
     def _mark_seen(self, item_id: str) -> bool:
         if item_id in self.seen_set:
@@ -149,41 +232,8 @@ class InstaBot:
         self.seen_set.add(item_id)
         self.seen_order.append(item_id)
         if len(self.seen_order) > 2500:
-            old = self.seen_order.popleft()
-            self.seen_set.discard(old)
+            self.seen_set.discard(self.seen_order.popleft())
         return True
-
-    def _sync_state(self, resp):
-        new_claim = resp.headers.get("x-ig-set-www-claim")
-        if new_claim and new_claim != "0":
-            self.session.headers["X-IG-WWW-Claim"] = new_claim
-
-        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
-        if new_csrf:
-            self.csrf = new_csrf
-            self.session.headers["X-CSRFToken"] = new_csrf
-
-    def _check_response(self, resp) -> str:
-        """Returns 'ok', 'ratelimit', or 'fatal'."""
-        if resp.status_code in (301, 302):
-            self.circuit_open = True
-            print(f"[!] Redirect ({resp.status_code}). Refresh IG_COOKIE.")
-            return "fatal"
-
-        body = resp.text.lower()
-        fatal_flags = ("challenge_required", "checkpoint_required", "feedback_required", "login_required")
-        if resp.status_code in (401, 403) or any(f in body for f in fatal_flags):
-            self.circuit_open = True
-            self._cancel_all_cs()
-            print(f"[!] SAFETY TRIP ({resp.status_code}): {resp.text[:250]}")
-            return "fatal"
-
-        if resp.status_code == 429 or "please wait a few minutes" in body:
-            self.cooldown_until = time.monotonic() + 45.0
-            print("[!] Soft 429 rate-limit — cooling down 45s to protect account.")
-            return "ratelimit"
-
-        return "ok"
 
     def _try_resolve_owner(self, data: dict):
         if self.owner_id:
@@ -202,34 +252,33 @@ class InstaBot:
                     return
 
     async def bootstrap(self) -> bool:
-        me_resp = await self.session.get(
-            f"{API_BASE}/accounts/current_user/",
-            params={"edit": "true"},
-            allow_redirects=False,
-        )
-        self._sync_state(me_resp)
-        if self._check_response(me_resp) == "fatal":
-            return False
-
-        if me_resp.status_code == 200:
-            uname = me_resp.json().get("user", {}).get("username", "unknown")
-            print(f"[*] Mobile auth verified as @{uname}")
+        for acc in self.accounts:
+            me = await acc.session.get(
+                f"{API_BASE}/accounts/current_user/",
+                params={"edit": "true"},
+                allow_redirects=False,
+            )
+            acc.sync_state(me)
+            if acc.check_response(me) == "fatal":
+                if acc is self.primary:
+                    return False
+                continue
+            if me.status_code == 200:
+                uname = me.json().get("user", {}).get("username", "unknown")
+                print(f"[*] ACC#{acc.index} verified as @{uname}")
 
         url = f"{API_BASE}/direct_v2/inbox/"
         for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
-            resp = await self.session.get(url, params=params, allow_redirects=False)
-            self._sync_state(resp)
-            if self._check_response(resp) == "fatal":
+            resp = await self.primary.session.get(url, params=params, allow_redirects=False)
+            self.primary.sync_state(resp)
+            if self.primary.check_response(resp) == "fatal":
                 return False
-
             if resp.status_code == 200:
                 self.inbox_params = params
                 print(f"[*] Inbox connected (profile #{idx})")
                 self._process_inbox_payload(resp.json())
                 return True
-
-            print(f"[!] Inbox profile #{idx} failed ({resp.status_code}): {resp.text[:200]}")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.8)
 
         return False
 
@@ -256,94 +305,71 @@ class InstaBot:
         if not self.initialized:
             self.initialized = True
             status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username}"
-            print(f"[*] Bot online (ID: {self.bot_id}) | Threads: {len(threads)} | Owner: {status}")
+            print(f"[*] Bot online | Accounts: {len(self.accounts)} | Threads: {len(threads)} | Owner: {status}")
 
         return queued_cmds
 
-    async def send_dm(self, thread_id: str, text: str) -> str:
-        if self.circuit_open:
-            return "fatal"
-
-        now = time.monotonic()
-        if now < self.cooldown_until:
-            await asyncio.sleep(self.cooldown_until - now)
-
-        otid = generate_otid()
-        url = f"{API_BASE}/direct_v2/threads/broadcast/text/"
-        payload = {
-            "action": "send_item",
-            "is_shh_mode": "0",
-            "send_attribution": "direct_thread",
-            "thread_ids": f"[{thread_id}]",
-            "text": text,
-            "client_context": otid,
-            "mutation_token": otid,
-            "offline_threading_id": otid,
-            "_uuid": self.device_uuid,
-            "device_id": self.android_id,
-            "nav_chain": "1qT:feed_timeline:1,1qT:direct_inbox:2,1qT:direct_thread:3",
-        }
-
-        async with self.send_lock:
-            resp = await self.session.post(url, data=payload, allow_redirects=False)
-            self._sync_state(resp)
-            state = self._check_response(resp)
-            if state == "ok":
-                if resp.status_code == 200:
-                    preview = text.splitlines()[0][:45]
-                    print(f"[+] Sent ({thread_id[-6:]}): {preview}")
-                else:
-                    print(f"[!] Send failed ({resp.status_code}): {resp.text[:200]}")
-            return state
-
     def _stop_cs(self, thread_id: str) -> bool:
-        task = self.cs_tasks.pop(thread_id, None)
-        if task and not task.done():
-            task.cancel()
-            print(f"[*] Stopped ^cs in thread {thread_id}")
-            return True
-        return False
+        tasks = self.cs_tasks.pop(thread_id, None)
+        if not tasks:
+            return False
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        print(f"[*] Stopped ^cs in thread {thread_id}")
+        return True
 
     def _cancel_all_cs(self):
         for tid in list(self.cs_tasks.keys()):
             self._stop_cs(tid)
 
-    async def _cs_loop(self, thread_id: str, base_text: str, delay: float):
-        pool = EMOJIS.copy()
+    async def _account_cs_loop(self, acc: IGAccount, thread_id: str, variants: list[str], delay: float):
+        """Pipelined HTTP/2 spam worker with bounded concurrency (zero RTT stall, zero OOM)."""
+        sem = asyncio.Semaphore(CONCURRENCY)
+        inflight: set[asyncio.Task] = set()
+        pool = list(range(len(variants)))
         random.shuffle(pool)
         idx = 0
-        last_emoji = ""
+        last_variant = -1
 
-        print(f"[*] Started ^cs in {thread_id} | delay={delay}s | text='{base_text}'")
+        async def _fire(msg: str):
+            try:
+                await acc.send_dm(thread_id, msg)
+            finally:
+                sem.release()
+
         try:
-            while not self.circuit_open:
+            while not acc.circuit_open:
+                now = time.monotonic()
+                if now < acc.cooldown_until:
+                    await asyncio.sleep(acc.cooldown_until - now)
+                    continue
+
                 if idx >= len(pool):
                     random.shuffle(pool)
-                    # Guarantee next emoji differs from previous message's emoji
-                    if pool[0] == last_emoji:
+                    if pool[0] == last_variant:
                         pool[0], pool[-1] = pool[-1], pool[0]
                     idx = 0
 
-                emoji = pool[idx]
+                v_idx = pool[idx]
                 idx += 1
-                last_emoji = emoji
+                last_variant = v_idx
 
-                msg = build_cs_message(base_text, emoji)
-                state = await self.send_dm(thread_id, msg)
-                if state == "fatal":
-                    break
-                if state == "ratelimit":
-                    await asyncio.sleep(45.0)
-                    continue
+                await sem.acquire()
+                t = asyncio.create_task(_fire(variants[v_idx]))
+                inflight.add(t)
+                t.add_done_callback(inflight.discard)
 
-                # Organic micro-jitter around requested delay so intervals aren't robotic
-                jitter = random.uniform(0.08, 0.32)
-                await asyncio.sleep(delay + jitter)
+                if delay > 0:
+                    # Proportional micro-jitter (~10%) so 0.1s stays ~0.1s
+                    await asyncio.sleep(delay + random.uniform(0, delay * 0.12))
+                else:
+                    await asyncio.sleep(0)
         except asyncio.CancelledError:
-            pass
-        finally:
-            if self.cs_tasks.get(thread_id) is asyncio.current_task():
-                self.cs_tasks.pop(thread_id, None)
+            for t in list(inflight):
+                if not t.done():
+                    t.cancel()
+            raise
 
     async def handle_command(self, thread_id: str, raw_text: str):
         parts = raw_text[len(PREFIX):].strip().split(" ", 1)
@@ -351,28 +377,26 @@ class InstaBot:
         args = parts[1].strip() if len(parts) > 1 else ""
 
         if cmd == "ping":
-            await self.send_dm(thread_id, "online.")
+            await self.primary.send_dm(thread_id, f"online ({len(self.accounts)} acc).")
         elif cmd == "say":
             if args:
-                await self.send_dm(thread_id, args)
+                await self.primary.send_dm(thread_id, args)
         elif cmd == "id":
-            await self.send_dm(thread_id, f"thread: {thread_id}")
+            await self.primary.send_dm(thread_id, f"thread: {thread_id}")
         elif cmd == "help":
-            await self.send_dm(
+            await self.primary.send_dm(
                 thread_id,
                 "commands: ^cs <msg> <sec> | ^uncs / ^stop | ^stopall | ^say <msg> | ^ping | ^id",
             )
         elif cmd == "cs":
             if not args:
                 return
-            # Parse trailing number as delay (e.g. "^cs HELLO THIS IS TEST MSG 1")
-            delay = 1.5
+            delay = 0.25
             msg_text = args
             split_tail = args.rsplit(" ", 1)
             if len(split_tail) == 2:
                 try:
-                    parsed = float(split_tail[1])
-                    delay = max(parsed, 0.6)  # Safe floor
+                    delay = max(float(split_tail[1]), 0.0)
                     msg_text = split_tail[0].strip()
                 except ValueError:
                     pass
@@ -381,9 +405,13 @@ class InstaBot:
                 return
 
             self._stop_cs(thread_id)
-            self.cs_tasks[thread_id] = asyncio.create_task(
-                self._cs_loop(thread_id, msg_text, delay)
-            )
+            variants = build_cs_variants(msg_text)
+            active_accs = [a for a in self.accounts if not a.circuit_open]
+            print(f"[*] ^cs START ({thread_id[-6:]}) | accs={len(active_accs)} | delay={delay}s | '{msg_text}'")
+            self.cs_tasks[thread_id] = [
+                asyncio.create_task(self._account_cs_loop(acc, thread_id, variants, delay))
+                for acc in active_accs
+            ]
         elif cmd in ("uncs", "stop"):
             self._stop_cs(thread_id)
         elif cmd == "stopall":
@@ -393,20 +421,20 @@ class InstaBot:
         url = f"{API_BASE}/direct_v2/inbox/"
         error_streak = 0
 
-        while not self.circuit_open:
+        while not self.primary.circuit_open:
             try:
                 now = time.monotonic()
-                if now < self.cooldown_until:
-                    await asyncio.sleep(min(self.cooldown_until - now, 5.0))
+                if now < self.primary.cooldown_until:
+                    await asyncio.sleep(min(self.primary.cooldown_until - now, 4.0))
                     continue
 
-                resp = await self.session.get(url, params=self.inbox_params, allow_redirects=False)
-                self._sync_state(resp)
-                state = self._check_response(resp)
+                resp = await self.primary.session.get(url, params=self.inbox_params, allow_redirects=False)
+                self.primary.sync_state(resp)
+                state = self.primary.check_response(resp)
                 if state == "fatal":
                     break
                 if state == "ratelimit":
-                    await asyncio.sleep(10.0)
+                    await asyncio.sleep(5.0)
                     continue
 
                 if resp.status_code == 200:
@@ -417,14 +445,14 @@ class InstaBot:
                         asyncio.create_task(self.handle_command(tid, text))
                 else:
                     error_streak += 1
-                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:200]}")
+                    print(f"[!] Inbox status {resp.status_code}: {resp.text[:180]}")
                     if error_streak >= 3:
-                        await asyncio.sleep(10.0)
+                        await asyncio.sleep(8.0)
                         continue
             except Exception as e:
                 print(f"[!] Poll error: {e}")
 
-            await asyncio.sleep(random.uniform(1.2, 2.0))
+            await asyncio.sleep(random.uniform(0.8, 1.3))
 
         self._cancel_all_cs()
         print("[!] Worker halted cleanly.")
@@ -437,7 +465,8 @@ class InstaBot:
             await self.poll_inbox()
         finally:
             self._cancel_all_cs()
-            await self.session.close()
+            for acc in self.accounts:
+                await acc.session.close()
 
 
 if __name__ == "__main__":
