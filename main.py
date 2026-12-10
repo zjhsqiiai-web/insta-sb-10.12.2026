@@ -3,11 +3,11 @@ import logging
 import os
 import random
 import re
+import json
 from pathlib import Path
 
 from aiograpi import Client
 from aiograpi.exceptions import (
-    ChallengeRequired,
     LoginRequired,
     RateLimitError,
     ClientError,
@@ -17,6 +17,8 @@ from aiograpi.exceptions import (
 RAW_COOKIE = os.environ["IG_COOKIE"]
 OWNER_USERNAME = os.environ["OWNER"].strip().lstrip("@").lower()
 PREFIX = "^"
+# Session file is persisted locally. On Railway this is ephemeral,
+# but the bot will re-seed from IG_COOKIE on every redeploy.
 SESSION_FILE = Path("session.json")
 
 logging.basicConfig(
@@ -25,12 +27,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 log = logging.getLogger("ig-bot")
-
-
-# ── Helpers ────────────────────────────────────────────────────
-def jittered_backoff(attempt: int, base: float = 2.0, cap: float = 300.0) -> float:
-    delay = min(cap, base * (2 ** attempt))
-    return delay + random.uniform(0, delay * 0.25)
 
 
 def extract_sessionid(raw: str) -> str:
@@ -43,27 +39,27 @@ def extract_sessionid(raw: str) -> str:
     return raw
 
 
+def jittered_backoff(attempt: int, base: float = 2.0, cap: float = 300.0) -> float:
+    delay = min(cap, base * (2 ** attempt))
+    return delay + random.uniform(0, delay * 0.25)
+
+
 # ── Session Bootstrap ─────────────────────────────────────────
 async def bootstrap_client() -> Client:
-    """
-    Load the persisted session if it exists. Otherwise seed from IG_COOKIE once,
-    then persist immediately. The raw cookie is only ever used as a seed.
-    """
+    """Load a persisted session or seed from IG_COOKIE."""
     cl = Client()
 
-    # Case 1: A stable session file already exists
     if SESSION_FILE.exists():
         log.info("Loading persisted session from %s", SESSION_FILE)
         cl.load_settings(SESSION_FILE)
         try:
-            await cl.get_timeline_feed()  # lightweight validation
+            await cl.get_timeline_feed()
             log.info("Persisted session is valid.")
             return cl
         except LoginRequired:
             log.warning("Persisted session rejected. Re-seeding from IG_COOKIE.")
             SESSION_FILE.unlink()
 
-    # Case 2: First boot (or stale session) — seed from cookie
     sessionid = extract_sessionid(RAW_COOKIE)
     log.info("Seeding session from IG_COOKIE (first boot or recovery).")
 
@@ -116,7 +112,7 @@ def parse_command(raw_text: str) -> tuple[str | None, str]:
     return cmd, args
 
 
-async def handle_command(cl: Client, thread_id: int, raw_text: str, rt=None):
+async def handle_command(cl: Client, thread_id: int, raw_text: str):
     cmd, args = parse_command(raw_text)
     if not cmd:
         return
@@ -124,15 +120,6 @@ async def handle_command(cl: Client, thread_id: int, raw_text: str, rt=None):
     log.info("Executing command '%s' in thread %s", cmd, thread_id)
 
     async def send(text: str):
-        # Prefer MQTT direct send when the realtime client is available.
-        if rt is not None:
-            try:
-                await rt.direct_send_text(thread_id, text)
-                log.info("Sent via MQTT to thread %s: %s", thread_id, text[:80])
-                return
-            except Exception as e:
-                log.warning("MQTT send failed, falling back to REST: %s", e)
-
         for attempt in range(3):
             try:
                 await cl.direct_send(text, thread_ids=[thread_id])
@@ -153,6 +140,7 @@ async def handle_command(cl: Client, thread_id: int, raw_text: str, rt=None):
                 log.warning("Send error (attempt %d): %s — retrying in %.1fs",
                             attempt + 1, e, wait)
                 await asyncio.sleep(wait)
+        log.error("Failed to send to thread %s after retries.", thread_id)
 
     if cmd == "ping":
         await send("online.")
@@ -170,23 +158,33 @@ async def handle_command(cl: Client, thread_id: int, raw_text: str, rt=None):
         await send("commands: ^ping | ^say <msg> | ^id | ^help")
 
 
-# ── Realtime MQTT Loop ───────────────────────────────────────
-async def run_realtime(cl: Client, owner_id: int):
+# ── Realtime MQTT Handler (Corrected) ────────────────────────
+def make_realtime_handler(cl: Client, owner_id: int, seen: set[str]):
     """
-    Connect to Instagram's native MQTToT transport via aiograpi.
-    This handles ALPN negotiation, Thrift framing, and jittered keepalive.
+    Factory for the realtime message callback.
+    Logs the raw payload and uses a flexible parser.
     """
-    seen: set[str] = set()
     initialized = False
 
     def handle_message(payload: dict):
         nonlocal initialized
-        threads = (
-            payload.get("data", {})
-            .get("direct_v2", {})
-            .get("inbox", {})
-            .get("threads", [])
-        )
+
+        # DEBUG: Print the raw payload once so you can see its actual shape.
+        # Remove this line after verifying the structure.
+        log.debug("RAW MQTT PAYLOAD: %s", json.dumps(payload, indent=2)[:2000])
+
+        # The payload shape can vary. Try common paths.
+        # The aiograpi direct_subscribe() method attaches the message-sync
+        # data under different keys depending on the server version.
+        data = payload.get("data", payload)  # some versions wrap in "data"
+        direct_v2 = data.get("direct_v2", {})
+        inbox = direct_v2.get("inbox", {})
+        threads = inbox.get("threads", [])
+
+        # Some payloads nest the thread items directly under the payload root.
+        if not threads:
+            threads = data.get("threads", [])
+
         for thread in threads:
             tid = thread.get("thread_id")
             if tid is None:
@@ -209,34 +207,24 @@ async def run_realtime(cl: Client, owner_id: int):
                     and isinstance(text, str)
                     and text.startswith(PREFIX)
                 ):
-                    asyncio.create_task(
-                        handle_command(cl, tid, text, rt=rt)
-                    )
+                    log.info("Realtime command received: %s", text)
+                    asyncio.create_task(handle_command(cl, tid, text))
 
         if len(seen) > 5000:
-            seen.clear()  # hard bound for Railway memory limits
+            seen.clear()
 
         if not initialized:
             initialized = True
-            log.info(
-                "Realtime bot online. Owner ID=%s. Listening for commands…",
-                owner_id,
-            )
+            log.info("Realtime bot online. Owner ID=%s. Listening for commands…", owner_id)
 
-    cl.realtime_on("message", handle_message)
-    log.info("Connecting to Realtime MQTT transport…")
-    rt = await cl.realtime_connect()
-    await rt.direct_subscribe()
-    log.info("Subscribed to Direct message sync. Bot is live.")
-
-    while True:
-        await asyncio.sleep(3600)
+    return handle_message
 
 
-# ── Polling Fallback ────────────────────────────────────────
+# ── REST Polling Fallback ───────────────────────────────────
 async def run_polling_fallback(cl: Client, owner_id: int):
     """
     Slow REST polling as a safety net. Interval is 60–120 s with jitter.
+    This ensures the bot still works even if MQTT parsing fails.
     """
     seen: set[str] = set()
     initialized = False
@@ -260,7 +248,7 @@ async def run_polling_fallback(cl: Client, owner_id: int):
                         and isinstance(msg.text, str)
                         and msg.text.startswith(PREFIX)
                     ):
-                        await handle_command(cl, tid, msg.text, rt=None)
+                        await handle_command(cl, tid, msg.text)
 
             if not initialized:
                 initialized = True
@@ -291,14 +279,26 @@ async def main():
     cl = await bootstrap_client()
     owner_id = await resolve_owner_id(cl)
 
+    seen: set[str] = set()
+    handler = make_realtime_handler(cl, owner_id, seen)
+
+    cl.realtime_on("message", handler)
+    log.info("Connecting to Realtime MQTT transport…")
+    rt = await cl.realtime_connect()
+    await rt.direct_subscribe()
+    log.info("Subscribed to Direct message sync. Bot is live.")
+
+    # Start the fallback poller in parallel.
+    fallback_task = asyncio.create_task(run_polling_fallback(cl, owner_id))
+
     try:
-        await run_realtime(cl, owner_id)
-    except Exception as e:
-        log.error("Realtime MQTT failed: %s", e)
-        log.info("Falling back to slow REST polling.")
-        await run_polling_fallback(cl, owner_id)
+        # Keep the process alive. The MQTT client handles reconnection internally.
+        while True:
+            await asyncio.sleep(3600)
     finally:
+        fallback_task.cancel()
         cl.dump_settings(SESSION_FILE)
+        await cl.realtime_disconnect()
         await cl.close()
         log.info("Bot shut down cleanly.")
 
