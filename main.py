@@ -17,7 +17,6 @@ from curl_cffi.requests import AsyncSession
 RAW_COOKIES = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
-CONCURRENCY = 2  # HTTP/2 send concurrency per account for ^cs
 
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
@@ -30,6 +29,8 @@ EMOJIS = [
     "🖤", "⚔️", "👁️", "🌪️", "💎", "🐍", "🦅", "☄️", "🔱", "💣",
     "🥶", "🦇", "🕸️", "🧨", "🐉", "🌋", "💫", "🏴", "⛓️", "🎭",
 ]
+
+ZW_CHARS = ("\u200b", "\u200c", "\u2060")
 
 INBOX_PARAM_PROFILES = [
     {
@@ -99,7 +100,18 @@ def extract_error_code(text: str) -> str:
     return ""
 
 
-def build_cs_variants(base_text: str, max_chars: int = 900, max_lines: int = 15) -> list[str]:
+def salt_text(text: str) -> str:
+    """Adds invisible zero-width variance so Meta's duplicate-content hash sees unique payloads."""
+    salt = "".join(random.choices(ZW_CHARS, k=random.randint(2, 4)))
+    if " " in text:
+        parts = text.split(" ")
+        pos = random.randrange(len(parts))
+        parts[pos] = parts[pos] + salt
+        return " ".join(parts)
+    return text + salt
+
+
+def build_cs_variants(base_text: str, max_chars: int = 880, max_lines: int = 15) -> list[str]:
     variants = []
     for emoji in EMOJIS:
         line = f"{base_text} - {emoji}"
@@ -134,9 +146,12 @@ class IGAccount:
         self.mid = self.cookies.get("mid", "")
 
         self.circuit_open = False
-        self.send_cooldown_until = 0.0
+        # Separate cooldown buckets so DM and GC-title throttles don't reset each other
+        self.dm_cooldown_until = 0.0
+        self.title_cooldown_until = 0.0
         self.poll_cooldown_until = 0.0
-        self.send_rl_streak = 0
+        self.dm_rl_streak = 0
+        self.title_rl_streak = 0
         self.poll_rl_streak = 0
 
         auth_payload = json.dumps(
@@ -187,7 +202,8 @@ class IGAccount:
             self.csrf = new_csrf
             self.session.headers["X-CSRFToken"] = new_csrf
 
-    def check_response(self, resp, is_send: bool = False) -> str:
+    def check_response(self, resp, kind: str = "poll") -> str:
+        """kind: 'dm', 'title', or 'poll'."""
         if resp.status_code in (301, 302):
             self.circuit_open = True
             print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh session.")
@@ -201,17 +217,25 @@ class IGAccount:
             return "fatal"
 
         if "feedback_required" in body:
-            self.send_cooldown_until = time.monotonic() + 180.0
-            print(f"[ACC#{self.index}!] Action block (feedback_required) — pausing sends 180s")
+            if kind == "title":
+                self.title_cooldown_until = time.monotonic() + 180.0
+            else:
+                self.dm_cooldown_until = time.monotonic() + 180.0
+            print(f"[ACC#{self.index}!] Action block (feedback_required) — pausing {kind} 180s")
             return "ratelimit"
 
         if resp.status_code in (403, 429) or "please wait a few minutes" in body:
             code_info = extract_error_code(resp.text)
-            if is_send:
-                self.send_rl_streak += 1
-                wait = min(15.0 * (2 ** (self.send_rl_streak - 1)), 120.0)
-                self.send_cooldown_until = time.monotonic() + wait
-                print(f"[ACC#{self.index}!] Send throttle ({resp.status_code}{code_info}) — cooling down {wait:.0f}s")
+            if kind == "dm":
+                self.dm_rl_streak += 1
+                wait = min(20.0 * (2 ** (self.dm_rl_streak - 1)), 180.0)
+                self.dm_cooldown_until = time.monotonic() + wait
+                print(f"[ACC#{self.index}!] DM throttle ({resp.status_code}{code_info}) — cooling down {wait:.0f}s")
+            elif kind == "title":
+                self.title_rl_streak += 1
+                wait = min(20.0 * (2 ** (self.title_rl_streak - 1)), 180.0)
+                self.title_cooldown_until = time.monotonic() + wait
+                print(f"[ACC#{self.index}!] Title throttle ({resp.status_code}{code_info}) — cooling down {wait:.0f}s")
             else:
                 self.poll_rl_streak += 1
                 wait = min(10.0 * (2 ** (self.poll_rl_streak - 1)), 60.0)
@@ -220,13 +244,17 @@ class IGAccount:
             return "ratelimit"
 
         if resp.status_code >= 500:
-            if is_send:
-                self.send_cooldown_until = max(self.send_cooldown_until, time.monotonic() + 1.5)
+            if kind == "dm":
+                self.dm_cooldown_until = max(self.dm_cooldown_until, time.monotonic() + 1.5)
+            elif kind == "title":
+                self.title_cooldown_until = max(self.title_cooldown_until, time.monotonic() + 1.5)
             return "server_error"
 
         if resp.status_code == 200:
-            if is_send:
-                self.send_rl_streak = 0
+            if kind == "dm":
+                self.dm_rl_streak = 0
+            elif kind == "title":
+                self.title_rl_streak = 0
             else:
                 self.poll_rl_streak = 0
         return "ok"
@@ -234,7 +262,7 @@ class IGAccount:
     async def send_dm(self, thread_id: str, text: str) -> str:
         if self.circuit_open:
             return "fatal"
-        if time.monotonic() < self.send_cooldown_until:
+        if time.monotonic() < self.dm_cooldown_until:
             return "ratelimit"
 
         otid = generate_otid()
@@ -249,7 +277,6 @@ class IGAccount:
             "offline_threading_id": otid,
             "_uuid": self.device_uuid,
             "device_id": self.android_id,
-            "nav_chain": "1qT:feed_timeline:1,1qT:direct_inbox:2,1qT:direct_thread:3",
         }
 
         try:
@@ -259,9 +286,9 @@ class IGAccount:
                 allow_redirects=False,
             )
             self.sync_state(resp)
-            state = self.check_response(resp, is_send=True)
+            state = self.check_response(resp, kind="dm")
             if state == "server_error":
-                print(f"[ACC#{self.index}!] Send {resp.status_code} (thread contention) — brief 1.5s pause")
+                print(f"[ACC#{self.index}!] Send {resp.status_code} (contention) — 1.5s pause")
             elif state == "ok" and resp.status_code != 200:
                 print(f"[ACC#{self.index}!] Send {resp.status_code}: {resp.text[:160]}")
                 return "error"
@@ -273,7 +300,7 @@ class IGAccount:
     async def update_title(self, thread_id: str, title: str) -> str:
         if self.circuit_open:
             return "fatal"
-        if time.monotonic() < self.send_cooldown_until:
+        if time.monotonic() < self.title_cooldown_until:
             return "ratelimit"
 
         payload = {
@@ -290,9 +317,9 @@ class IGAccount:
                 allow_redirects=False,
             )
             self.sync_state(resp)
-            state = self.check_response(resp, is_send=True)
+            state = self.check_response(resp, kind="title")
             if state == "server_error":
-                print(f"[ACC#{self.index}!] Title {resp.status_code} (thread lock) — brief 1.5s pause")
+                print(f"[ACC#{self.index}!] Title {resp.status_code} (thread lock) — 1.5s pause")
             elif state == "ok" and resp.status_code != 200:
                 print(f"[ACC#{self.index}!] Title {resp.status_code}: {resp.text[:160]}")
                 return "error"
@@ -367,7 +394,7 @@ class InstaBot:
                 allow_redirects=False,
             )
             acc.sync_state(me)
-            if acc.check_response(me) == "fatal":
+            if acc.check_response(me, kind="poll") == "fatal":
                 continue
             if me.status_code == 200:
                 acc.username = me.json().get("user", {}).get("username", f"acc{acc.index}")
@@ -380,7 +407,7 @@ class InstaBot:
         for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
             resp = await self.listener.session.get(url, params=params, allow_redirects=False)
             self.listener.sync_state(resp)
-            if self.listener.check_response(resp) == "fatal":
+            if self.listener.check_response(resp, kind="poll") == "fatal":
                 if not self._failover_listener():
                     return False
                 continue
@@ -448,18 +475,11 @@ class InstaBot:
     async def _account_cs_loop(
         self, acc: IGAccount, thread_id: str, variants: list[str], delay: float, start_offset: float = 0.0
     ):
-        sem = asyncio.Semaphore(CONCURRENCY)
-        inflight: set[asyncio.Task] = set()
+        """Sequential 1-in-flight loop per account with invisible payload salting."""
         pool = list(range(len(variants)))
         random.shuffle(pool)
         idx = 0
         last_variant = -1
-
-        async def _fire(msg: str):
-            try:
-                await acc.send_dm(thread_id, msg)
-            finally:
-                sem.release()
 
         try:
             if start_offset > 0:
@@ -467,8 +487,8 @@ class InstaBot:
 
             while not acc.circuit_open:
                 now = time.monotonic()
-                if now < acc.send_cooldown_until:
-                    await asyncio.sleep(acc.send_cooldown_until - now)
+                if now < acc.dm_cooldown_until:
+                    await asyncio.sleep(acc.dm_cooldown_until - now)
                     continue
 
                 if idx >= len(pool):
@@ -481,23 +501,19 @@ class InstaBot:
                 idx += 1
                 last_variant = v_idx
 
-                await sem.acquire()
-                t = asyncio.create_task(_fire(variants[v_idx]))
-                inflight.add(t)
-                t.add_done_callback(inflight.discard)
+                msg = salt_text(variants[v_idx])
+                state = await acc.send_dm(thread_id, msg)
+                if state in ("fatal", "ratelimit"):
+                    continue
 
                 if delay > 0:
-                    await asyncio.sleep(delay + random.uniform(0, delay * 0.12))
+                    await asyncio.sleep(delay + random.uniform(0.05, max(delay * 0.2, 0.12)))
                 else:
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(0.05)
         except asyncio.CancelledError:
-            for t in list(inflight):
-                if not t.done():
-                    t.cancel()
             raise
 
     async def _gcnc_round_robin_loop(self, thread_id: str, variants: list[str], delay: float):
-        """Alternates across all healthy accounts sequentially so update_title never hits 500 write locks."""
         pool = list(range(len(variants)))
         random.shuffle(pool)
         idx = 0
@@ -514,13 +530,13 @@ class InstaBot:
                 chosen = None
                 for offset in range(len(alive)):
                     candidate = alive[(acc_cursor + offset) % len(alive)]
-                    if now >= candidate.send_cooldown_until:
+                    if now >= candidate.title_cooldown_until:
                         chosen = candidate
                         acc_cursor = (acc_cursor + offset + 1) % len(alive)
                         break
 
                 if chosen is None:
-                    soonest = min(a.send_cooldown_until for a in alive)
+                    soonest = min(a.title_cooldown_until for a in alive)
                     await asyncio.sleep(min(max(soonest - now, 0.5), 3.0))
                     continue
 
@@ -542,14 +558,14 @@ class InstaBot:
                     continue
 
                 if delay > 0:
-                    await asyncio.sleep(delay + random.uniform(0, delay * 0.12))
+                    await asyncio.sleep(delay + random.uniform(0.05, max(delay * 0.15, 0.1)))
                 else:
                     await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             raise
 
     @staticmethod
-    def _parse_text_and_delay(args: str, default_delay: float = 0.25) -> tuple[str, float]:
+    def _parse_text_and_delay(args: str, default_delay: float = 0.5) -> tuple[str, float]:
         delay = default_delay
         text = args
         split_tail = args.rsplit(" ", 1)
@@ -570,7 +586,7 @@ class InstaBot:
                 ordered.append(acc)
 
         for acc in ordered:
-            if acc.circuit_open or time.monotonic() < acc.send_cooldown_until:
+            if acc.circuit_open or time.monotonic() < acc.dm_cooldown_until:
                 continue
             state = await acc.send_dm(thread_id, text)
             if state == "ok":
@@ -583,7 +599,7 @@ class InstaBot:
 
         if cmd == "ping":
             alive = self._alive_accounts()
-            ready = sum(1 for a in alive if time.monotonic() >= a.send_cooldown_until)
+            ready = sum(1 for a in alive if time.monotonic() >= a.dm_cooldown_until)
             await self._reply(thread_id, f"online ({ready}/{len(alive)} ready).")
         elif cmd == "status":
             now = time.monotonic()
@@ -591,10 +607,10 @@ class InstaBot:
             for a in self.accounts:
                 if a.circuit_open:
                     st = "dead"
-                elif now < a.send_cooldown_until:
-                    st = f"cooldown {int(a.send_cooldown_until - now)}s"
                 else:
-                    st = "ready"
+                    dm_wait = max(0, int(a.dm_cooldown_until - now))
+                    t_wait = max(0, int(a.title_cooldown_until - now))
+                    st = f"dm:{dm_wait}s title:{t_wait}s" if (dm_wait or t_wait) else "ready"
                 lines.append(f"ACC#{a.index} @{a.username}: {st}")
             await self._reply(thread_id, "\n".join(lines))
         elif cmd == "say":
@@ -610,7 +626,7 @@ class InstaBot:
         elif cmd == "cs":
             if not args:
                 return
-            msg_text, delay = self._parse_text_and_delay(args, 0.25)
+            msg_text, delay = self._parse_text_and_delay(args, 0.5)
             if not msg_text:
                 return
 
@@ -630,7 +646,7 @@ class InstaBot:
         elif cmd == "gcnc":
             if not args:
                 return
-            gc_name, delay = self._parse_text_and_delay(args, 0.5)
+            gc_name, delay = self._parse_text_and_delay(args, 0.8)
             if not gc_name:
                 return
 
@@ -665,7 +681,7 @@ class InstaBot:
 
                 resp = await self.listener.session.get(url, params=self.inbox_params, allow_redirects=False)
                 self.listener.sync_state(resp)
-                state = self.listener.check_response(resp, is_send=False)
+                state = self.listener.check_response(resp, kind="poll")
                 if state == "fatal":
                     if not self._failover_listener():
                         break
