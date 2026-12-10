@@ -17,7 +17,7 @@ from curl_cffi.requests import AsyncSession
 RAW_COOKIES = os.environ["IG_COOKIE"]
 OWNER = os.environ["OWNER"].strip().lstrip("@")
 PREFIX = "^"
-CONCURRENCY = 4  # Max simultaneous in-flight HTTP/2 requests per account
+CONCURRENCY = 2  # Balanced HTTP/2 concurrency per account to avoid instant item_ack 403s
 
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
@@ -62,7 +62,6 @@ def split_sessions(raw: str) -> list[str]:
                 out.append(line)
         return out
 
-    # Single line: raw session1, session2, session3 OR multiple full cookies
     if ";" not in raw or raw.count("sessionid=") > 1:
         return [p.strip() for p in raw.split(",") if p.strip()]
     return [raw]
@@ -73,7 +72,6 @@ def parse_cookies(raw: str) -> dict:
     cleaned = re.sub(r"^cookie\s*:\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = cleaned.replace("\r", "").replace("\n", "")
 
-    # Allow raw sessionid directly (e.g. 41189314550%3Af0s2...)
     if "=" not in cleaned:
         return {"sessionid": cleaned} if cleaned else {}
 
@@ -91,7 +89,6 @@ def generate_otid() -> str:
 
 
 def build_cs_variants(base_text: str, max_chars: int = 900, max_lines: int = 15) -> list[str]:
-    """Pre-builds all emoji message variants once so the hot loop does zero formatting."""
     variants = []
     for emoji in EMOJIS:
         line = f"{base_text} - {emoji}"
@@ -108,7 +105,6 @@ def build_cs_variants(base_text: str, max_chars: int = 900, max_lines: int = 15)
 
 
 def build_gcnc_variants(base_name: str, max_chars: int = 95) -> list[str]:
-    """Pre-builds all GC title variants with rotating trailing emojis."""
     return [f"{base_name} - {emoji}"[:max_chars] for emoji in EMOJIS]
 
 
@@ -126,7 +122,8 @@ class IGAccount:
         self.mid = self.cookies.get("mid", "")
 
         self.circuit_open = False
-        self.cooldown_until = 0.0
+        self.send_cooldown_until = 0.0
+        self.poll_cooldown_until = 0.0
         self.rl_streak = 0
 
         auth_payload = json.dumps(
@@ -177,24 +174,35 @@ class IGAccount:
             self.csrf = new_csrf
             self.session.headers["X-CSRFToken"] = new_csrf
 
-    def check_response(self, resp) -> str:
+    def check_response(self, resp, is_send: bool = False) -> str:
         if resp.status_code in (301, 302):
             self.circuit_open = True
             print(f"[ACC#{self.index}!] Redirect ({resp.status_code}). Refresh session.")
             return "fatal"
 
         body = resp.text.lower()
-        fatal_flags = ("challenge_required", "checkpoint_required", "feedback_required", "login_required")
-        if resp.status_code in (401, 403) or any(f in body for f in fatal_flags):
+        hard_fatal_flags = ("challenge_required", "checkpoint_required", "login_required")
+        if resp.status_code == 401 or any(f in body for f in hard_fatal_flags):
             self.circuit_open = True
-            print(f"[ACC#{self.index}!] SAFETY TRIP ({resp.status_code}): {resp.text[:220]}")
+            print(f"[ACC#{self.index}!] FATAL AUTH ({resp.status_code}): {resp.text[:220]}")
             return "fatal"
 
-        if resp.status_code == 429 or "please wait a few minutes" in body:
+        # Soft action-block: pause sending on this account without killing inbox polling
+        if "feedback_required" in body:
+            self.send_cooldown_until = time.monotonic() + 180.0
+            print(f"[ACC#{self.index}!] Action block (feedback_required) — pausing sends 180s")
+            return "ratelimit"
+
+        # Temporary DM velocity throttle (403 item_ack / 429) -> cooldown only, never fatal
+        if resp.status_code in (403, 429) or "please wait a few minutes" in body:
             self.rl_streak += 1
-            wait = min(8.0 * (2 ** (self.rl_streak - 1)), 45.0)
-            self.cooldown_until = time.monotonic() + wait
-            print(f"[ACC#{self.index}!] Soft 429 — adaptive pause {wait:.0f}s")
+            wait = min(15.0 * (2 ** (self.rl_streak - 1)), 60.0)
+            if is_send:
+                self.send_cooldown_until = time.monotonic() + wait
+                print(f"[ACC#{self.index}!] Send throttle ({resp.status_code}) — cooling down {wait:.0f}s")
+            else:
+                self.poll_cooldown_until = time.monotonic() + wait
+                print(f"[ACC#{self.index}!] Poll throttle ({resp.status_code}) — cooling down {wait:.0f}s")
             return "ratelimit"
 
         if resp.status_code == 200:
@@ -204,7 +212,7 @@ class IGAccount:
     async def send_dm(self, thread_id: str, text: str) -> str:
         if self.circuit_open:
             return "fatal"
-        if time.monotonic() < self.cooldown_until:
+        if time.monotonic() < self.send_cooldown_until:
             return "ratelimit"
 
         otid = generate_otid()
@@ -229,7 +237,7 @@ class IGAccount:
                 allow_redirects=False,
             )
             self.sync_state(resp)
-            state = self.check_response(resp)
+            state = self.check_response(resp, is_send=True)
             if state == "ok" and resp.status_code != 200:
                 print(f"[ACC#{self.index}!] Send {resp.status_code}: {resp.text[:160]}")
                 return "error"
@@ -241,7 +249,7 @@ class IGAccount:
     async def update_title(self, thread_id: str, title: str) -> str:
         if self.circuit_open:
             return "fatal"
-        if time.monotonic() < self.cooldown_until:
+        if time.monotonic() < self.send_cooldown_until:
             return "ratelimit"
 
         payload = {
@@ -258,7 +266,7 @@ class IGAccount:
                 allow_redirects=False,
             )
             self.sync_state(resp)
-            state = self.check_response(resp)
+            state = self.check_response(resp, is_send=True)
             if state == "ok" and resp.status_code != 200:
                 print(f"[ACC#{self.index}!] Title {resp.status_code}: {resp.text[:160]}")
                 return "error"
@@ -275,7 +283,7 @@ class InstaBot:
             raise RuntimeError("IG_COOKIE is empty.")
 
         self.accounts = [IGAccount(c, i + 1) for i, c in enumerate(chunks)]
-        self.primary = self.accounts[0]
+        self.listener = self.accounts[0]
 
         self.owner_username = OWNER.lower()
         self.owner_id: str | None = OWNER if OWNER.isdigit() else None
@@ -284,11 +292,21 @@ class InstaBot:
         self.initialized = False
         self.inbox_params: dict | None = None
 
-        # Independent task maps so ^cs and ^gcnc run in parallel
         self.cs_tasks: dict[str, list[asyncio.Task]] = {}
         self.gcnc_tasks: dict[str, list[asyncio.Task]] = {}
 
-        print(f"[*] Loaded {len(self.accounts)} account(s) | Primary ID: {self.primary.bot_id}")
+        print(f"[*] Loaded {len(self.accounts)} account(s) | Listener ID: {self.listener.bot_id}")
+
+    def _alive_accounts(self) -> list[IGAccount]:
+        return [a for a in self.accounts if not a.circuit_open]
+
+    def _failover_listener(self) -> bool:
+        for acc in self.accounts:
+            if not acc.circuit_open:
+                self.listener = acc
+                print(f"[*] Switched inbox listener to ACC#{acc.index} (ID: {acc.bot_id})")
+                return True
+        return False
 
     def _mark_seen(self, item_id: str) -> bool:
         if item_id in self.seen_set:
@@ -324,19 +342,22 @@ class InstaBot:
             )
             acc.sync_state(me)
             if acc.check_response(me) == "fatal":
-                if acc is self.primary:
-                    return False
                 continue
             if me.status_code == 200:
                 uname = me.json().get("user", {}).get("username", "unknown")
                 print(f"[*] ACC#{acc.index} verified as @{uname}")
 
+        if self.listener.circuit_open and not self._failover_listener():
+            return False
+
         url = f"{API_BASE}/direct_v2/inbox/"
         for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
-            resp = await self.primary.session.get(url, params=params, allow_redirects=False)
-            self.primary.sync_state(resp)
-            if self.primary.check_response(resp) == "fatal":
-                return False
+            resp = await self.listener.session.get(url, params=params, allow_redirects=False)
+            self.listener.sync_state(resp)
+            if self.listener.check_response(resp) == "fatal":
+                if not self._failover_listener():
+                    return False
+                continue
             if resp.status_code == 200:
                 self.inbox_params = params
                 print(f"[*] Inbox connected (profile #{idx})")
@@ -369,7 +390,7 @@ class InstaBot:
         if not self.initialized:
             self.initialized = True
             status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username}"
-            print(f"[*] Bot online | Accounts: {len(self.accounts)} | Threads: {len(threads)} | Owner: {status}")
+            print(f"[*] Bot online | Accounts: {len(self._alive_accounts())}/{len(self.accounts)} | Threads: {len(threads)} | Owner: {status}")
 
         return queued_cmds
 
@@ -400,7 +421,6 @@ class InstaBot:
             self._stop_gcnc(tid)
 
     async def _account_cs_loop(self, acc: IGAccount, thread_id: str, variants: list[str], delay: float):
-        """Pipelined HTTP/2 spam worker with bounded concurrency."""
         sem = asyncio.Semaphore(CONCURRENCY)
         inflight: set[asyncio.Task] = set()
         pool = list(range(len(variants)))
@@ -417,8 +437,8 @@ class InstaBot:
         try:
             while not acc.circuit_open:
                 now = time.monotonic()
-                if now < acc.cooldown_until:
-                    await asyncio.sleep(acc.cooldown_until - now)
+                if now < acc.send_cooldown_until:
+                    await asyncio.sleep(acc.send_cooldown_until - now)
                     continue
 
                 if idx >= len(pool):
@@ -447,7 +467,6 @@ class InstaBot:
             raise
 
     async def _account_gcnc_loop(self, acc: IGAccount, thread_id: str, variants: list[str], delay: float):
-        """Pipelined HTTP/2 GC title changer running parallel to ^cs."""
         sem = asyncio.Semaphore(CONCURRENCY)
         inflight: set[asyncio.Task] = set()
         pool = list(range(len(variants)))
@@ -464,8 +483,8 @@ class InstaBot:
         try:
             while not acc.circuit_open:
                 now = time.monotonic()
-                if now < acc.cooldown_until:
-                    await asyncio.sleep(acc.cooldown_until - now)
+                if now < acc.send_cooldown_until:
+                    await asyncio.sleep(acc.send_cooldown_until - now)
                     continue
 
                 if idx >= len(pool):
@@ -506,20 +525,28 @@ class InstaBot:
                 pass
         return text, delay
 
+    async def _reply(self, thread_id: str, text: str):
+        for acc in [self.listener, *self._alive_accounts()]:
+            if not acc.circuit_open and time.monotonic() >= acc.send_cooldown_until:
+                await acc.send_dm(thread_id, text)
+                return
+
     async def handle_command(self, thread_id: str, raw_text: str):
         parts = raw_text[len(PREFIX):].strip().split(" ", 1)
         cmd = parts[0].lower()
         args = parts[1].strip() if len(parts) > 1 else ""
 
         if cmd == "ping":
-            await self.primary.send_dm(thread_id, f"online ({len(self.accounts)} acc).")
+            alive = self._alive_accounts()
+            ready = sum(1 for a in alive if time.monotonic() >= a.send_cooldown_until)
+            await self._reply(thread_id, f"online ({ready}/{len(alive)} ready).")
         elif cmd == "say":
             if args:
-                await self.primary.send_dm(thread_id, args)
+                await self._reply(thread_id, args)
         elif cmd == "id":
-            await self.primary.send_dm(thread_id, f"thread: {thread_id}")
+            await self._reply(thread_id, f"thread: {thread_id}")
         elif cmd == "help":
-            await self.primary.send_dm(
+            await self._reply(
                 thread_id,
                 "commands: ^cs <msg> <sec> | ^uncs | ^gcnc <name> <sec> | ^ungcnc | ^stop | ^stopall | ^say <msg> | ^ping | ^id",
             )
@@ -532,7 +559,7 @@ class InstaBot:
 
             self._stop_cs(thread_id)
             variants = build_cs_variants(msg_text)
-            active_accs = [a for a in self.accounts if not a.circuit_open]
+            active_accs = self._alive_accounts()
             print(f"[*] ^cs START ({thread_id[-6:]}) | accs={len(active_accs)} | delay={delay}s | '{msg_text}'")
             self.cs_tasks[thread_id] = [
                 asyncio.create_task(self._account_cs_loop(acc, thread_id, variants, delay))
@@ -549,7 +576,7 @@ class InstaBot:
 
             self._stop_gcnc(thread_id)
             variants = build_gcnc_variants(gc_name)
-            active_accs = [a for a in self.accounts if not a.circuit_open]
+            active_accs = self._alive_accounts()
             print(f"[*] ^gcnc START ({thread_id[-6:]}) | accs={len(active_accs)} | delay={delay}s | '{gc_name}'")
             self.gcnc_tasks[thread_id] = [
                 asyncio.create_task(self._account_gcnc_loop(acc, thread_id, variants, delay))
@@ -567,18 +594,23 @@ class InstaBot:
         url = f"{API_BASE}/direct_v2/inbox/"
         error_streak = 0
 
-        while not self.primary.circuit_open:
+        while True:
+            if self.listener.circuit_open and not self._failover_listener():
+                break
+
             try:
                 now = time.monotonic()
-                if now < self.primary.cooldown_until:
-                    await asyncio.sleep(min(self.primary.cooldown_until - now, 4.0))
+                if now < self.listener.poll_cooldown_until:
+                    await asyncio.sleep(min(self.listener.poll_cooldown_until - now, 4.0))
                     continue
 
-                resp = await self.primary.session.get(url, params=self.inbox_params, allow_redirects=False)
-                self.primary.sync_state(resp)
-                state = self.primary.check_response(resp)
+                resp = await self.listener.session.get(url, params=self.inbox_params, allow_redirects=False)
+                self.listener.sync_state(resp)
+                state = self.listener.check_response(resp, is_send=False)
                 if state == "fatal":
-                    break
+                    if not self._failover_listener():
+                        break
+                    continue
                 if state == "ratelimit":
                     await asyncio.sleep(5.0)
                     continue
@@ -601,7 +633,7 @@ class InstaBot:
             await asyncio.sleep(random.uniform(0.8, 1.3))
 
         self._cancel_all()
-        print("[!] Worker halted cleanly.")
+        print("[!] All accounts exhausted. Worker halted cleanly.")
 
     async def run(self):
         try:
