@@ -1,3 +1,4 @@
+# ig_bot.py — patched & optimized
 import asyncio
 import base64
 import hashlib
@@ -8,14 +9,15 @@ import re
 import time
 import uuid
 from collections import deque
+from http.cookies import SimpleCookie
 from urllib.parse import unquote
+
 from curl_cffi.requests import AsyncSession
 
-# --- SAME 2 ENV VARS IN RAILWAY ---
-RAW_COOKIES = os.environ["IG_COOKIE"]
-OWNER = os.environ["OWNER"].strip().lstrip("@")
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
 PREFIX = "^"
-
 API_BASE = "https://i.instagram.com/api/v1"
 ANDROID_UA = (
     "Instagram 449.0.0.52.84 Android (33/13; 480dpi; 1080x2400; "
@@ -32,22 +34,31 @@ ZW_CHARS = ("\u200b", "\u200c", "\u2060")
 
 REQ_TIMEOUT = 15.0
 LOCK_TIMEOUT = 25.0
-FATAL_CAP = 1800.0  # max 30m offline per account
+FATAL_CAP = 1800.0
+INITIAL_CMD_WINDOW_SEC = 60.0  # process commands up to 60s old on first poll
 
+# Preferred impersonation target; falls back at session construction time.
+IMPERSONATE = "chrome124"
+
+# Higher thread_message_limit so we don't silently drop commands.
 INBOX_PARAM_PROFILES = [
     {
         "visual_message_return_type": "unseen",
-        "thread_message_limit": "3",
+        "thread_message_limit": "20",
         "persistentBadging": "true",
-        "limit": "10",
+        "limit": "20",
         "folder": "0",
         "is_prefetching": "false",
     },
-    {"limit": "10", "thread_message_limit": "3", "folder": "0"},
+    {"limit": "20", "thread_message_limit": "20", "folder": "0"},
+    {"limit": "10", "thread_message_limit": "20", "folder": "0"},
     {},
 ]
 
 
+# ---------------------------------------------------------------------------
+# Parsing helpers
+# ---------------------------------------------------------------------------
 def split_sessions(raw: str) -> list[str]:
     raw = raw.strip()
     if not raw:
@@ -55,7 +66,7 @@ def split_sessions(raw: str) -> list[str]:
     if "|||" in raw:
         return [c.strip() for c in raw.split("|||") if c.strip()]
 
-    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     if len(lines) > 1:
         out = []
         for line in lines:
@@ -73,17 +84,22 @@ def split_sessions(raw: str) -> list[str]:
 def parse_cookies(raw: str) -> dict:
     cleaned = raw.strip().strip('"').strip("'")
     cleaned = re.sub(r"^cookie\s*:\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = cleaned.replace("\r", "").replace("\n", "")
+    # Separate multi-line inputs with a semicolon instead of gluing lines.
+    cleaned = cleaned.replace("\r", ";").replace("\n", ";")
+    cleaned = re.sub(r";\s*;+", ";", cleaned)
 
     if "=" not in cleaned:
-        return {"sessionid": cleaned} if cleaned else {}
+        val = cleaned.strip("; ")
+        return {"sessionid": val} if val else {}
 
     cookies = {}
     for part in cleaned.split(";"):
+        part = part.strip()
         if "=" in part:
-            k, v = part.strip().split("=", 1)
+            k, v = part.split("=", 1)
+            k, v = k.strip(), v.strip()
             if k:
-                cookies[k.strip()] = v.strip()
+                cookies[k] = v
     return cookies
 
 
@@ -101,21 +117,21 @@ def extract_error_code(text: str) -> int | None:
 
 
 def salt_text(text: str) -> str:
+    if not text:
+        return text
     salt = "".join(random.choices(ZW_CHARS, k=random.randint(2, 4)))
-    if " " in text:
-        parts = text.split(" ")
-        pos = random.randrange(len(parts))
-        parts[pos] = parts[pos] + salt
-        return " ".join(parts)
-    return text + salt
+    if " " not in text:
+        return text + salt
+    parts = text.split(" ")
+    parts[random.randrange(len(parts))] += salt
+    return " ".join(parts)
 
 
 def build_cs_variants(base_text: str, max_chars: int = 880, max_lines: int = 15) -> list[str]:
     variants = []
     for emoji in EMOJIS:
         line = f"{base_text} - {emoji}"
-        lines = []
-        total = 0
+        lines, total = [], 0
         for _ in range(max_lines):
             added = len(line) if not lines else len(line) + 2
             if total + added > max_chars:
@@ -126,29 +142,34 @@ def build_cs_variants(base_text: str, max_chars: int = 880, max_lines: int = 15)
     return variants
 
 
-def build_gcnc_variants(base_name: str, max_chars: int = 95) -> list[str]:
-    return [f"{base_name} - {emoji}"[:max_chars] for emoji in EMOJIS]
+def build_gcnc_variants(base_name: str, max_chars: int = 75) -> list[str]:
+    # IG group-chat titles are often capped ~75 chars; 95 tended to 400.
+    return [f"{base_name} - {e}"[:max_chars] for e in EMOJIS]
 
 
+# ---------------------------------------------------------------------------
+# Account
+# ---------------------------------------------------------------------------
 class IGAccount:
     def __init__(self, raw_cookie: str, index: int):
         self.index = index
         self.username = f"acc{index}"
         self.cookies = parse_cookies(raw_cookie)
+
         raw_sid = self.cookies.get("sessionid", "")
         if not raw_sid:
             raise RuntimeError(f"Session #{index} is missing 'sessionid'.")
 
+        # Keep both forms: raw for the Cookie header, decoded for IGT:2 blob.
+        self.raw_sessionid = raw_sid
         self.sessionid = unquote(raw_sid)
         self.bot_id = self.cookies.get("ds_user_id") or self.sessionid.split(":")[0]
         self.csrf = self.cookies.get("csrftoken", "")
         self.mid = self.cookies.get("mid", "")
 
-        # Recovery state (replaces permanent circuit_open)
+        # Recovery / rate-limit state
         self.fatal_until = 0.0
         self.fatal_streak = 0
-
-        # Rate-limit state
         self.dm_cooldown_until = 0.0
         self.title_cooldown_until = 0.0
         self.poll_cooldown_until = 0.0
@@ -159,7 +180,10 @@ class IGAccount:
         self.dm_sent = 0
         self.title_sent = 0
         self.dm_lock = asyncio.Lock()
+        self.title_lock = asyncio.Lock()
 
+        # Auth blob uses the *decoded* sessionid (colon form), which is what
+        # Instagram expects inside the IGT:2 payload.
         auth_payload = json.dumps(
             {"ds_user_id": self.bot_id, "sessionid": self.sessionid},
             separators=(",", ":"),
@@ -170,6 +194,9 @@ class IGAccount:
         self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ig-dev-{seed}"))
         self.android_id = "android-" + hashlib.md5(seed.encode()).hexdigest()[:16]
         self.pigeon_session = f"UFS-{uuid.uuid4()}-0"
+
+        # Source of truth for cookie header (explicit, not implicit jar).
+        self._cookie_parts = dict(self.cookies)
 
         headers = {
             "User-Agent": ANDROID_UA,
@@ -188,18 +215,33 @@ class IGAccount:
             "X-CSRFToken": self.csrf,
             "Accept-Language": "en-US",
             "Accept": "*/*",
+            "Cookie": self._cookie_header(),
         }
         if self.mid:
             headers["X-MID"] = self.mid
 
-        self.session = AsyncSession(
-            impersonate="chrome",
-            default_headers=False,
-            headers=headers,
-            max_clients=20,
-        )
+        self.session = self._build_session(headers)
 
-    # --- health ---
+    # -- session construction with curl_cffi version fallbacks --------------
+    def _build_session(self, headers):
+        base = dict(default_headers=False, headers=headers)
+        for imp in (IMPERSONATE, "chrome120", "chrome116", "chrome110", None):
+            for mc in (10, None):
+                kw = dict(base)
+                if imp:
+                    kw["impersonate"] = imp
+                if mc:
+                    kw["max_clients"] = mc
+                try:
+                    return AsyncSession(**kw)
+                except (TypeError, ValueError):
+                    continue
+        raise RuntimeError("Incompatible curl_cffi — no supported AsyncSession config")
+
+    def _cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self._cookie_parts.items())
+
+    # -- health ------------------------------------------------------------
     def is_dead(self) -> bool:
         return time.monotonic() < self.fatal_until
 
@@ -213,33 +255,44 @@ class IGAccount:
         self.fatal_until = 0.0
         self.fatal_streak = 0
 
-    def sync_state(self, resp):
-        lower_headers = {k.lower(): v for k, v in resp.headers.items()}
-        new_claim = lower_headers.get("x-ig-set-www-claim")
-        if new_claim and new_claim != "0":
-            self.session.headers["X-IG-WWW-Claim"] = new_claim
+    def _cool(self, kind: str, seconds: float):
+        now = time.monotonic()
+        if kind == "dm":
+            self.dm_cooldown_until = max(self.dm_cooldown_until, now + seconds)
+        elif kind == "title":
+            self.title_cooldown_until = max(self.title_cooldown_until, now + seconds)
+        else:
+            self.poll_cooldown_until = max(self.poll_cooldown_until, now + seconds)
 
-        new_mid = lower_headers.get("ig-set-x-mid") or resp.cookies.get("mid")
-        if new_mid:
-            self.mid = new_mid
-            self.session.headers["X-MID"] = new_mid
+    def _reset_streak(self, kind: str):
+        if kind == "dm":
+            self.dm_rl_streak = 0
+        elif kind == "title":
+            self.title_rl_streak = 0
+        else:
+            self.poll_rl_streak = 0
 
-        new_csrf = resp.cookies.get("csrftoken") or self.session.cookies.get("csrftoken")
-        if not new_csrf:
-            set_cookies = (
-                resp.headers.get_list("set-cookie")
-                if hasattr(resp.headers, "get_list")
-                else [lower_headers.get("set-cookie", "")]
-            )
-            for sc in set_cookies:
-                m = re.search(r"csrftoken=([^;]+)", sc or "")
-                if m and m.group(1):
-                    new_csrf = m.group(1)
-                    break
-
-        if new_csrf:
-            self.csrf = new_csrf
-            self.session.headers["X-CSRFToken"] = new_csrf
+    def _escalate(self, kind: str, code, feedback: bool = False):
+        now = time.monotonic()
+        if kind == "dm":
+            self.dm_rl_streak += 1
+            if feedback or code == 1404006:
+                steps = (300.0, 900.0, 1800.0, 3600.0, FATAL_CAP)
+                wait = steps[min(self.dm_rl_streak - 1, len(steps) - 1)]
+            else:
+                wait = min(20.0 * (2 ** (self.dm_rl_streak - 1)), 180.0)
+            self.dm_cooldown_until = now + wait
+            print(f"[ACC#{self.index}!] DM block — rest {wait:.0f}s (streak {self.dm_rl_streak})")
+        elif kind == "title":
+            self.title_rl_streak += 1
+            wait = min(30.0 * (2 ** (self.title_rl_streak - 1)), 600.0)
+            self.title_cooldown_until = now + wait
+            print(f"[ACC#{self.index}!] Title block — rest {wait:.0f}s")
+        else:
+            self.poll_rl_streak += 1
+            wait = min(10.0 * (2 ** (self.poll_rl_streak - 1)), 120.0)
+            self.poll_cooldown_until = now + wait
+            print(f"[ACC#{self.index}!] Poll throttle — cool {wait:.0f}s")
 
     def reset_cooldowns(self):
         self.dm_cooldown_until = 0.0
@@ -249,68 +302,116 @@ class IGAccount:
         self.title_rl_streak = 0
         self.poll_rl_streak = 0
 
+    # -- response handling -------------------------------------------------
+    def sync_state(self, resp):
+        try:
+            lower = {k.lower(): v for k, v in resp.headers.items()}
+        except Exception:
+            lower = {}
+
+        new_claim = lower.get("x-ig-set-www-claim")
+        if new_claim and new_claim != "0":
+            self.session.headers["X-IG-WWW-Claim"] = new_claim
+
+        updated = False
+
+        def _apply(name: str, value: str):
+            nonlocal updated
+            nl = name.lower()
+            if nl not in ("csrftoken", "mid", "sessionid", "ds_user_id", "rur"):
+                return
+            if self._cookie_parts.get(name) != value:
+                self._cookie_parts[name] = value
+                updated = True
+            if nl == "csrftoken":
+                self.csrf = value
+                self.session.headers["X-CSRFToken"] = value
+            elif nl == "mid":
+                self.mid = value
+                self.session.headers["X-MID"] = value
+
+        # Preferred source: response cookie jar.
+        try:
+            if resp.cookies:
+                for name, value in resp.cookies.items():
+                    if name and value:
+                        _apply(name, value)
+        except Exception:
+            pass
+
+        # Fallback: parse raw set-cookie headers.
+        try:
+            get_list = getattr(resp.headers, "get_list", None)
+            set_cookies = get_list("set-cookie") if get_list else []
+        except Exception:
+            set_cookies = []
+        for sc in set_cookies:
+            try:
+                jar = SimpleCookie()
+                jar.load(sc)
+                for name, morsel in jar.items():
+                    _apply(name, morsel.value)
+            except Exception:
+                continue
+
+        if updated:
+            self.session.headers["Cookie"] = self._cookie_header()
+
     def check_response(self, resp, kind: str = "poll") -> str:
-        if resp.status_code in (301, 302):
-            self.mark_fatal(f"redirect {resp.status_code}")
+        text = resp.text
+        body = text.lower()
+
+        # Pre-parse error_code once (used for escalation).
+        code = None
+        if resp.status_code != 200 or '"status":"fail"' in body.replace(" ", ""):
+            code = extract_error_code(text)
+
+        # 1) Redirects: only fatal if they point to auth challenges.
+        if resp.status_code in (301, 302, 307, 308):
+            loc = (resp.headers.get("location", "") or "").lower()
+            if any(x in loc for x in ("login", "challenge", "checkpoint")):
+                self.mark_fatal(f"auth-redirect {resp.status_code}")
+                return "fatal"
+            self._cool(kind, 3.0)
+            return "error"
+
+        # 2) Hard auth failures.
+        if resp.status_code == 401:
+            self.mark_fatal("auth 401")
+            print(f"[ACC#{self.index}!] auth body: {text[:180]}")
+            return "fatal"
+        if any(f in body for f in ("challenge_required", "checkpoint_required", "login_required")):
+            self.mark_fatal("challenge")
+            print(f"[ACC#{self.index}!] auth body: {text[:180]}")
             return "fatal"
 
-        body = resp.text.lower()
-        hard_fatal_flags = ("challenge_required", "checkpoint_required", "login_required")
-        if resp.status_code == 401 or any(f in body for f in hard_fatal_flags):
-            self.mark_fatal(f"auth {resp.status_code}")
-            print(f"[ACC#{self.index}!] auth body: {resp.text[:180]}")
-            return "fatal"
-
-        if "feedback_required" in body:
-            if kind == "title":
-                self.title_cooldown_until = time.monotonic() + 300.0
-            else:
-                self.dm_cooldown_until = time.monotonic() + 300.0
-            print(f"[ACC#{self.index}!] feedback_required — resting {kind} 300s")
+        # 3) Rate-limit signals on any status.
+        feedback = "feedback_required" in body
+        if resp.status_code in (403, 429) or feedback or "please wait a few minutes" in body:
+            self._escalate(kind, code, feedback=feedback)
             return "ratelimit"
 
-        if resp.status_code in (403, 429) or "please wait a few minutes" in body:
-            code = extract_error_code(resp.text)
-            code_info = f", code={code}" if code is not None else ""
-
-            if kind == "dm":
-                self.dm_rl_streak += 1
-                if code == 1404006:
-                    steps = (60.0, 300.0, 900.0, 1800.0)
-                    wait = steps[min(self.dm_rl_streak - 1, len(steps) - 1)]
-                else:
-                    wait = min(20.0 * (2 ** (self.dm_rl_streak - 1)), 180.0)
-                self.dm_cooldown_until = time.monotonic() + wait
-                print(f"[ACC#{self.index}!] DM block ({resp.status_code}{code_info}) — rest {wait:.0f}s")
-            elif kind == "title":
-                self.title_rl_streak += 1
-                wait = min(30.0 * (2 ** (self.title_rl_streak - 1)), 300.0)
-                self.title_cooldown_until = time.monotonic() + wait
-                print(f"[ACC#{self.index}!] Title block ({resp.status_code}{code_info}) — rest {wait:.0f}s")
-            else:
-                self.poll_rl_streak += 1
-                wait = min(10.0 * (2 ** (self.poll_rl_streak - 1)), 60.0)
-                self.poll_cooldown_until = time.monotonic() + wait
-                print(f"[ACC#{self.index}!] Poll throttle ({resp.status_code}{code_info}) — cool {wait:.0f}s")
-            return "ratelimit"
-
+        # 4) Server errors.
         if resp.status_code >= 500:
-            if kind == "dm":
-                self.dm_cooldown_until = max(self.dm_cooldown_until, time.monotonic() + 1.5)
-            elif kind == "title":
-                self.title_cooldown_until = max(self.title_cooldown_until, time.monotonic() + 1.5)
+            self._cool(kind, 1.5)
             return "server_error"
 
+        # 5) 200 but body signals an error — do NOT count as a successful send.
         if resp.status_code == 200:
+            if code is not None or '"status":"fail"' in body.replace(" ", ""):
+                self._escalate(kind, code, feedback=feedback)
+                return "ratelimit"
             self.mark_healthy()
-            if kind == "dm":
-                self.dm_rl_streak = 0
-            elif kind == "title":
-                self.title_rl_streak = 0
-            else:
-                self.poll_rl_streak = 0
+            self._reset_streak(kind)
+            return "ok"
+
+        # 6) Anything else.
+        if resp.status_code >= 400:
+            self._cool(kind, 2.0)
+            return "error"
         return "ok"
 
+    # -- sending -----------------------------------------------------------
     async def send_dm(self, thread_id: str, text: str) -> str:
         if self.is_dead():
             return "fatal"
@@ -338,32 +439,33 @@ class IGAccount:
                 if self.is_dead() or time.monotonic() < self.dm_cooldown_until:
                     return "ratelimit"
                 try:
-                    resp = await self.session.post(
-                        f"{API_BASE}/direct_v2/threads/broadcast/text/",
-                        data=payload,
-                        allow_redirects=False,
-                        timeout=REQ_TIMEOUT,
+                    resp = await asyncio.wait_for(
+                        self.session.post(
+                            f"{API_BASE}/direct_v2/threads/broadcast/text/",
+                            data=payload,
+                            allow_redirects=False,
+                            timeout=REQ_TIMEOUT,
+                        ),
+                        timeout=REQ_TIMEOUT + 2.0,
                     )
+                except asyncio.TimeoutError:
+                    print(f"[ACC#{self.index}!] send timeout")
+                    self._cool("dm", 3.0)
+                    return "error"
                 except Exception as e:
                     print(f"[ACC#{self.index}!] send net: {type(e).__name__}")
-                    self.dm_cooldown_until = max(
-                        self.dm_cooldown_until, time.monotonic() + 3.0
-                    )
+                    self._cool("dm", 3.0)
                     return "error"
                 self.sync_state(resp)
                 state = self.check_response(resp, kind="dm")
                 if state == "ok":
-                    if resp.status_code == 200:
-                        self.dm_sent += 1
-                    else:
-                        print(f"[ACC#{self.index}!] send {resp.status_code}: {resp.text[:140]}")
-                        return "error"
+                    self.dm_sent += 1
                 return state
 
         try:
             return await asyncio.wait_for(_do(), timeout=LOCK_TIMEOUT)
         except asyncio.TimeoutError:
-            print(f"[ACC#{self.index}!] send hard-timeout {LOCK_TIMEOUT}s — releasing lock")
+            print(f"[ACC#{self.index}!] send hard-timeout {LOCK_TIMEOUT}s")
             return "error"
 
     async def update_title(self, thread_id: str, title: str) -> str:
@@ -377,28 +479,32 @@ class IGAccount:
             payload["_csrftoken"] = self.csrf
 
         async def _do() -> str:
-            try:
-                resp = await self.session.post(
-                    f"{API_BASE}/direct_v2/threads/{thread_id}/update_title/",
-                    data=payload,
-                    allow_redirects=False,
-                    timeout=REQ_TIMEOUT,
-                )
-            except Exception as e:
-                print(f"[ACC#{self.index}!] title net: {type(e).__name__}")
-                self.title_cooldown_until = max(
-                    self.title_cooldown_until, time.monotonic() + 3.0
-                )
-                return "error"
-            self.sync_state(resp)
-            state = self.check_response(resp, kind="title")
-            if state == "ok":
-                if resp.status_code == 200:
-                    self.title_sent += 1
-                else:
-                    print(f"[ACC#{self.index}!] title {resp.status_code}: {resp.text[:140]}")
+            async with self.title_lock:  # serialise title updates per account
+                if self.is_dead() or time.monotonic() < self.title_cooldown_until:
+                    return "ratelimit"
+                try:
+                    resp = await asyncio.wait_for(
+                        self.session.post(
+                            f"{API_BASE}/direct_v2/threads/{thread_id}/update_title/",
+                            data=payload,
+                            allow_redirects=False,
+                            timeout=REQ_TIMEOUT,
+                        ),
+                        timeout=REQ_TIMEOUT + 2.0,
+                    )
+                except asyncio.TimeoutError:
+                    print(f"[ACC#{self.index}!] title timeout")
+                    self._cool("title", 3.0)
                     return "error"
-            return state
+                except Exception as e:
+                    print(f"[ACC#{self.index}!] title net: {type(e).__name__}")
+                    self._cool("title", 3.0)
+                    return "error"
+                self.sync_state(resp)
+                state = self.check_response(resp, kind="title")
+                if state == "ok":
+                    self.title_sent += 1
+                return state
 
         try:
             return await asyncio.wait_for(_do(), timeout=LOCK_TIMEOUT)
@@ -407,17 +513,35 @@ class IGAccount:
             return "error"
 
 
+# ---------------------------------------------------------------------------
+# Bot
+# ---------------------------------------------------------------------------
 class InstaBot:
     def __init__(self):
-        chunks = split_sessions(RAW_COOKIES)
-        if not chunks:
-            raise RuntimeError("IG_COOKIE is empty.")
+        raw_cookies = os.environ.get("IG_COOKIE", "").strip()
+        owner_env = os.environ.get("OWNER", "").strip().lstrip("@")
+        if not raw_cookies:
+            raise RuntimeError("Missing required env var: IG_COOKIE")
+        if not owner_env:
+            raise RuntimeError("Missing required env var: OWNER")
 
-        self.accounts = [IGAccount(c, i + 1) for i, c in enumerate(chunks)]
+        chunks = split_sessions(raw_cookies)
+        if not chunks:
+            raise RuntimeError("IG_COOKIE parsed to zero sessions.")
+
+        self.accounts: list[IGAccount] = []
+        for i, c in enumerate(chunks):
+            try:
+                self.accounts.append(IGAccount(c, i + 1))
+            except Exception as e:
+                print(f"[!] Failed to init account #{i + 1}: {e}")
+        if not self.accounts:
+            raise RuntimeError("No usable accounts after parsing IG_COOKIE.")
         self.listener = self.accounts[0]
 
-        self.owner_username = OWNER.lower()
-        self.owner_id: str | None = OWNER if OWNER.isdigit() else None
+        self.owner_username = owner_env.lower()
+        self.owner_id: str | None = owner_env if owner_env.isdigit() else None
+
         self.seen_set: set[str] = set()
         self.seen_order: deque[str] = deque()
         self.initialized = False
@@ -425,21 +549,33 @@ class InstaBot:
 
         self.cs_tasks: dict[str, asyncio.Task] = {}
         self.gcnc_tasks: dict[str, asyncio.Task] = {}
+        self.cs_lock = asyncio.Lock()
+        self.gcnc_lock = asyncio.Lock()
+
+        self.cmd_tasks: set[asyncio.Task] = set()
+        self.thread_cmd_locks: dict[str, asyncio.Lock] = {}
 
         print(f"[*] Loaded {len(self.accounts)} account(s) | Listener ID: {self.listener.bot_id}")
+        if not self.owner_id:
+            print(f"[*] Owner is @{self.owner_username} (will resolve via inbox)")
 
+    # -- helpers -----------------------------------------------------------
     def _alive_accounts(self) -> list[IGAccount]:
         return [a for a in self.accounts if not a.is_dead()]
 
-    def _failover_listener(self) -> bool:
+    async def _failover_listener(self) -> bool:
         for acc in self.accounts:
-            if not acc.is_dead():
-                self.listener = acc
-                print(f"[*] Listener → ACC#{acc.index} (ID: {acc.bot_id})")
+            if acc.is_dead():
+                continue
+            if acc is self.listener:
                 return True
+            self.listener = acc
+            print(f"[*] Listener → ACC#{acc.index} (ID: {acc.bot_id})")
+            await self._warm_account(acc)
+            return True
         return False
 
-    def _mark_seen(self, item_id: str) -> bool:
+    def _mark_seen(self, item_id) -> bool:
         if item_id in self.seen_set:
             return False
         self.seen_set.add(item_id)
@@ -451,129 +587,30 @@ class InstaBot:
     def _try_resolve_owner(self, data: dict):
         if self.owner_id:
             return
-        viewer = data.get("viewer") or {}
-        if str(viewer.get("username", "")).lower() == self.owner_username:
-            self.owner_id = str(viewer.get("pk") or viewer.get("pk_id") or viewer.get("id"))
-            print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
-            return
-
         for thread in data.get("inbox", {}).get("threads", []):
             for user in thread.get("users", []):
                 if str(user.get("username", "")).lower() == self.owner_username:
-                    self.owner_id = str(user.get("pk") or user.get("pk_id") or user.get("id"))
-                    print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
-                    return
+                    pk = user.get("pk") or user.get("pk_id") or user.get("id")
+                    if pk:
+                        self.owner_id = str(pk)
+                        print(f"[*] Resolved owner @{self.owner_username} -> ID {self.owner_id}")
+                        return
 
-    async def _warm_account(self, acc: IGAccount):
-        try:
-            if not acc.csrf or acc.session.headers.get("X-IG-WWW-Claim") == "0":
-                warm = await acc.session.get(
-                    f"{API_BASE}/direct_v2/inbox/",
-                    params={"limit": "1", "thread_message_limit": "1", "folder": "0"},
-                    allow_redirects=False,
-                    timeout=REQ_TIMEOUT,
-                )
-                acc.sync_state(warm)
+    def _spawn_cmd(self, thread_id: str, text: str):
+        lock = self.thread_cmd_locks.setdefault(thread_id, asyncio.Lock())
 
-            if acc.session.headers.get("X-IG-WWW-Claim") == "0":
-                rr = await acc.session.get(
-                    f"{API_BASE}/direct_v2/ranked_recipients/",
-                    params={"mode": "raven", "show_threads": "true"},
-                    allow_redirects=False,
-                    timeout=REQ_TIMEOUT,
-                )
-                acc.sync_state(rr)
+        async def _run():
+            async with lock:
+                try:
+                    await self.handle_command(thread_id, text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    print(f"[!] cmd error ({thread_id[-6:]}): {type(e).__name__}: {e}")
 
-            if not acc.csrf:
-                fh = await acc.session.get(
-                    f"{API_BASE}/si/fetch_headers/",
-                    params={"challenge_type": "signup", "guid": acc.device_uuid.replace("-", "")},
-                    allow_redirects=False,
-                    timeout=REQ_TIMEOUT,
-                )
-                acc.sync_state(fh)
-        except Exception as e:
-            print(f"[ACC#{acc.index}] warm failed: {type(e).__name__}")
-
-    async def bootstrap(self) -> bool:
-        for acc in self.accounts:
-            try:
-                me = await acc.session.get(
-                    f"{API_BASE}/accounts/current_user/",
-                    params={"edit": "true"},
-                    allow_redirects=False,
-                    timeout=REQ_TIMEOUT,
-                )
-                acc.sync_state(me)
-                if acc.check_response(me, kind="poll") == "fatal":
-                    continue
-                if me.status_code == 200:
-                    acc.username = me.json().get("user", {}).get("username", f"acc{acc.index}")
-
-                await self._warm_account(acc)
-                claim_ok = acc.session.headers.get("X-IG-WWW-Claim", "0") != "0"
-                print(
-                    f"[*] ACC#{acc.index} @{acc.username} "
-                    f"| csrf={'OK' if acc.csrf else 'MISSING'} | claim={'OK' if claim_ok else '0'}"
-                )
-            except Exception as e:
-                print(f"[ACC#{acc.index}] bootstrap error: {type(e).__name__}")
-                acc.mark_fatal("bootstrap")
-
-        if self.listener.is_dead() and not self._failover_listener():
-            print("[!] No live listener at boot — poll loop will wait for recovery")
-            return True  # don't exit; poll_inbox will handle waits
-
-        url = f"{API_BASE}/direct_v2/inbox/"
-        for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
-            try:
-                resp = await self.listener.session.get(
-                    url, params=params, allow_redirects=False, timeout=REQ_TIMEOUT
-                )
-            except Exception:
-                continue
-            self.listener.sync_state(resp)
-            if self.listener.check_response(resp, kind="poll") == "fatal":
-                if not self._failover_listener():
-                    return True
-                continue
-            if resp.status_code == 200:
-                self.inbox_params = params
-                print(f"[*] Inbox connected (profile #{idx})")
-                self._process_inbox_payload(resp.json())
-                return True
-            await asyncio.sleep(0.8)
-
-        # fall back to default params
-        self.inbox_params = INBOX_PARAM_PROFILES[-1]
-        return True
-
-    def _process_inbox_payload(self, data: dict) -> list[tuple[str, str]]:
-        self._try_resolve_owner(data)
-        threads = data.get("inbox", {}).get("threads", [])
-        queued_cmds: list[tuple[str, str]] = []
-
-        for thread in threads:
-            tid = str(thread["thread_id"])
-            for item in reversed(thread.get("items", [])):
-                item_id = item.get("item_id")
-                if not item_id or not self._mark_seen(item_id):
-                    continue
-                if not self.initialized:
-                    continue
-
-                sender_id = str(item.get("user_id", ""))
-                text = item.get("text", "")
-
-                if self.owner_id and sender_id == self.owner_id and isinstance(text, str) and text.startswith(PREFIX):
-                    queued_cmds.append((tid, text))
-
-        if not self.initialized:
-            self.initialized = True
-            status = f"ID {self.owner_id}" if self.owner_id else f"waiting for @{self.owner_username}"
-            print(f"[*] Online | accs {len(self._alive_accounts())}/{len(self.accounts)} | threads {len(threads)} | owner {status}")
-
-        return queued_cmds
+        t = asyncio.create_task(_run())
+        self.cmd_tasks.add(t)
+        t.add_done_callback(self.cmd_tasks.discard)
 
     def _stop_cs(self, thread_id: str) -> bool:
         task = self.cs_tasks.pop(thread_id, None)
@@ -600,50 +637,214 @@ class InstaBot:
                 store.pop(thread_id, None)
 
         task.add_done_callback(_cleanup)
+        return task
 
-    def _cancel_all(self):
-        for tid in list(self.cs_tasks.keys()):
-            self._stop_cs(tid)
-        for tid in list(self.gcnc_tasks.keys()):
-            self._stop_gcnc(tid)
+    async def _cancel_all(self):
+        tasks = []
+        for store in (self.cs_tasks, self.gcnc_tasks):
+            for t in list(store.values()):
+                if not t.done():
+                    t.cancel()
+                    tasks.append(t)
+            store.clear()
+        for t in list(self.cmd_tasks):
+            if not t.done():
+                t.cancel()
+                tasks.append(t)
+        self.cmd_tasks.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _warm_account(self, acc: IGAccount):
+        try:
+            if not acc.csrf or acc.session.headers.get("X-IG-WWW-Claim") == "0":
+                warm = await acc.session.get(
+                    f"{API_BASE}/direct_v2/inbox/",
+                    params={"limit": "1", "thread_message_limit": "1", "folder": "0"},
+                    allow_redirects=False,
+                    timeout=REQ_TIMEOUT,
+                )
+                acc.sync_state(warm)
+
+            if acc.session.headers.get("X-IG-WWW-Claim") == "0":
+                rr = await acc.session.get(
+                    f"{API_BASE}/direct_v2/ranked_recipients/",
+                    params={"mode": "raven", "show_threads": "true"},
+                    allow_redirects=False,
+                    timeout=REQ_TIMEOUT,
+                )
+                acc.sync_state(rr)
+
+            if not acc.csrf:
+                fh = await acc.session.get(
+                    f"{API_BASE}/si/fetch_headers/",
+                    params={"challenge_type": "signup",
+                            "guid": acc.device_uuid.replace("-", "")},
+                    allow_redirects=False,
+                    timeout=REQ_TIMEOUT,
+                )
+                acc.sync_state(fh)
+        except Exception as e:
+            print(f"[ACC#{acc.index}] warm failed: {type(e).__name__}")
+
+    async def _reply(self, thread_id: str, text: str) -> bool:
+        ordered = [self.listener] + [a for a in self.accounts if a is not self.listener]
+        for acc in ordered:
+            if acc.is_dead():
+                continue
+            if time.monotonic() < acc.dm_cooldown_until:
+                continue
+            state = await acc.send_dm(thread_id, text)
+            if state == "ok":
+                return True
+        print(f"[!] reply failed ({thread_id[-6:]}): all accounts on cooldown/dead")
+        return False
+
+    # -- bootstrap ---------------------------------------------------------
+    async def bootstrap(self) -> bool:
+        for acc in self.accounts:
+            try:
+                me = await acc.session.get(
+                    f"{API_BASE}/accounts/current_user/",
+                    params={"edit": "true"},
+                    allow_redirects=False,
+                    timeout=REQ_TIMEOUT,
+                )
+                acc.sync_state(me)
+                if acc.check_response(me, kind="poll") == "fatal":
+                    continue
+                if me.status_code == 200:
+                    try:
+                        uname = me.json().get("user", {}).get("username")
+                        if uname:
+                            acc.username = uname
+                    except Exception:
+                        pass
+
+                await self._warm_account(acc)
+                claim_ok = acc.session.headers.get("X-IG-WWW-Claim", "0") != "0"
+                print(f"[*] ACC#{acc.index} @{acc.username} "
+                      f"| csrf={'OK' if acc.csrf else 'MISSING'} "
+                      f"| claim={'OK' if claim_ok else '0'}")
+            except Exception as e:
+                print(f"[ACC#{acc.index}] bootstrap error: {type(e).__name__}")
+                # Transient network errors shouldn't take the account offline.
+                if not any(k in type(e).__name__ for k in
+                           ("Timeout", "Connection", "Network", "SSL")):
+                    acc.mark_fatal("bootstrap")
+
+        if self.listener.is_dead():
+            if not await self._failover_listener():
+                print("[!] No live listener at boot — poll loop will wait for recovery")
+                return True
+
+        url = f"{API_BASE}/direct_v2/inbox/"
+        for idx, params in enumerate(INBOX_PARAM_PROFILES, start=1):
+            try:
+                resp = await self.listener.session.get(
+                    url, params=params, allow_redirects=False, timeout=REQ_TIMEOUT
+                )
+            except Exception:
+                continue
+            self.listener.sync_state(resp)
+            if self.listener.check_response(resp, kind="poll") == "fatal":
+                if not await self._failover_listener():
+                    return True
+                continue
+            if resp.status_code == 200:
+                self.inbox_params = params
+                print(f"[*] Inbox connected (profile #{idx})")
+                self._process_inbox_payload(resp.json())
+                return True
+            await asyncio.sleep(0.8)
+
+        self.inbox_params = INBOX_PARAM_PROFILES[-1]
+        return True
+
+    # -- inbox processing --------------------------------------------------
+    def _process_inbox_payload(self, data: dict) -> list[tuple[str, str]]:
+        self._try_resolve_owner(data)
+        threads = data.get("inbox", {}).get("threads", [])
+        queued: list[tuple[str, str]] = []
+
+        our_ids = {str(a.bot_id) for a in self.accounts}
+        cutoff_us = (
+            (time.time() - INITIAL_CMD_WINDOW_SEC) * 1_000_000
+            if not self.initialized else 0
+        )
+
+        for thread in threads:
+            tid = str(thread["thread_id"])
+            for item in reversed(thread.get("items", [])):
+                item_id = item.get("item_id")
+                if not item_id or not self._mark_seen(item_id):
+                    continue
+
+                # On the first successful poll, only handle *recent* commands.
+                ts = item.get("timestamp") or 0
+                if cutoff_us and ts and ts < cutoff_us:
+                    continue
+
+                sender_id = str(item.get("user_id", ""))
+                if sender_id in our_ids:
+                    continue  # never react to our own messages
+
+                text = item.get("text", "")
+                if (self.owner_id and sender_id == self.owner_id
+                        and isinstance(text, str) and text.startswith(PREFIX)):
+                    queued.append((tid, text))
+
+        if not self.initialized:
+            self.initialized = True
+            status = (f"ID {self.owner_id}" if self.owner_id
+                      else f"waiting for @{self.owner_username}")
+            print(f"[*] Online | accs {len(self._alive_accounts())}/{len(self.accounts)}"
+                  f" | threads {len(threads)} | owner {status}")
+
+        return queued
+
+    # -- looping workers ---------------------------------------------------
     async def _cs_round_robin_loop(self, thread_id: str, variants: list[str], delay: float):
-        pool = list(range(len(variants)))
+        n = len(variants)
+        pool = list(range(n))
         random.shuffle(pool)
         idx = 0
         last_variant = -1
         acc_cursor = 0
         inflight: set[asyncio.Task] = set()
 
+        jitter_min = 0.02
+        jitter_max = max(delay * 0.15, 0.06)
+
         try:
             while True:
                 alive = self._alive_accounts()
                 if not alive:
-                    await asyncio.sleep(3.0)  # wait for recovery, DO NOT break
+                    await asyncio.sleep(3.0)
                     continue
 
                 now = time.monotonic()
+                n_alive = len(alive)
                 chosen = None
-                for offset in range(len(alive)):
-                    candidate = alive[(acc_cursor + offset) % len(alive)]
-                    if now >= candidate.dm_cooldown_until and not candidate.dm_lock.locked():
-                        chosen = candidate
-                        acc_cursor = (acc_cursor + offset + 1) % len(alive)
+                for offset in range(n_alive):
+                    cand = alive[(acc_cursor + offset) % n_alive]
+                    if now >= cand.dm_cooldown_until and not cand.dm_lock.locked():
+                        chosen = cand
+                        acc_cursor = (acc_cursor + offset + 1) % n_alive
                         break
 
                 if chosen is None:
-                    soonest = min(
-                        (a.dm_cooldown_until for a in alive if not a.dm_lock.locked()),
-                        default=now + 2.0,
-                    )
+                    soonest = now + 2.0
+                    for a in alive:
+                        if not a.dm_lock.locked() and a.dm_cooldown_until < soonest:
+                            soonest = a.dm_cooldown_until
                     await asyncio.sleep(min(max(soonest - now, 0.3), 2.0))
                     continue
 
-                # backpressure on in-flight sends
-                if len(inflight) >= len(alive) * 2:
+                if len(inflight) >= n_alive * 2:
                     await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
 
-                if idx >= len(pool):
+                if idx >= n:
                     random.shuffle(pool)
                     if pool and pool[0] == last_variant:
                         pool[0], pool[-1] = pool[-1], pool[0]
@@ -659,13 +860,16 @@ class InstaBot:
 
                 def _done(tt: asyncio.Task):
                     inflight.discard(tt)
-                    if not tt.cancelled() and tt.exception():
-                        print(f"[!] send_dm exception: {tt.exception()!r}")
+                    if tt.cancelled():
+                        return
+                    exc = tt.exception()
+                    if exc:
+                        print(f"[!] send_dm exception: {exc!r}")
 
                 t.add_done_callback(_done)
 
                 if delay > 0:
-                    await asyncio.sleep(delay + random.uniform(0.02, max(delay * 0.15, 0.06)))
+                    await asyncio.sleep(delay + random.uniform(jitter_min, jitter_max))
                 else:
                     await asyncio.sleep(0.05)
         except asyncio.CancelledError:
@@ -677,7 +881,8 @@ class InstaBot:
             print(f"[*] cs loop exited ({thread_id[-6:]})")
 
     async def _gcnc_round_robin_loop(self, thread_id: str, variants: list[str], delay: float):
-        pool = list(range(len(variants)))
+        n = len(variants)
+        pool = list(range(n))
         random.shuffle(pool)
         idx = 0
         last_variant = -1
@@ -687,24 +892,28 @@ class InstaBot:
             while True:
                 alive = self._alive_accounts()
                 if not alive:
-                    await asyncio.sleep(3.0)  # wait for recovery
+                    await asyncio.sleep(3.0)
                     continue
 
                 now = time.monotonic()
                 chosen = None
-                for offset in range(len(alive)):
-                    candidate = alive[(acc_cursor + offset) % len(alive)]
-                    if now >= candidate.title_cooldown_until:
-                        chosen = candidate
-                        acc_cursor = (acc_cursor + offset + 1) % len(alive)
+                n_alive = len(alive)
+                for offset in range(n_alive):
+                    cand = alive[(acc_cursor + offset) % n_alive]
+                    if now >= cand.title_cooldown_until and not cand.title_lock.locked():
+                        chosen = cand
+                        acc_cursor = (acc_cursor + offset + 1) % n_alive
                         break
 
                 if chosen is None:
-                    soonest = min(a.title_cooldown_until for a in alive)
+                    soonest = now + 3.0
+                    for a in alive:
+                        if not a.title_lock.locked() and a.title_cooldown_until < soonest:
+                            soonest = a.title_cooldown_until
                     await asyncio.sleep(min(max(soonest - now, 0.5), 3.0))
                     continue
 
-                if idx >= len(pool):
+                if idx >= n:
                     random.shuffle(pool)
                     if pool and pool[0] == last_variant:
                         pool[0], pool[-1] = pool[-1], pool[0]
@@ -730,36 +939,25 @@ class InstaBot:
         finally:
             print(f"[*] gcnc loop exited ({thread_id[-6:]})")
 
+    # -- command handling --------------------------------------------------
     @staticmethod
     def _parse_text_and_delay(args: str, default_delay: float = 0.5) -> tuple[str, float]:
         delay = default_delay
         text = args
-        split_tail = args.rsplit(" ", 1)
-        if len(split_tail) == 2:
+        tail = args.rsplit(" ", 1)
+        if len(tail) == 2:
             try:
-                delay = max(float(split_tail[1]), 0.0)
-                text = split_tail[0].strip()
+                delay = max(float(tail[1]), 0.0)
+                text = tail[0].strip()
             except ValueError:
                 pass
         return text, delay
 
-    async def _reply(self, thread_id: str, text: str):
-        seen_ids: set[int] = set()
-        ordered: list[IGAccount] = []
-        for acc in [self.listener, *self._alive_accounts()]:
-            if id(acc) not in seen_ids:
-                seen_ids.add(id(acc))
-                ordered.append(acc)
-
-        for acc in ordered:
-            if acc.is_dead() or time.monotonic() < acc.dm_cooldown_until:
-                continue
-            state = await acc.send_dm(thread_id, text)
-            if state == "ok":
-                return
-
     async def handle_command(self, thread_id: str, raw_text: str):
-        parts = raw_text[len(PREFIX):].strip().split(" ", 1)
+        body = raw_text[len(PREFIX):].strip()
+        if not body:
+            return
+        parts = body.split(" ", 1)
         cmd = parts[0].lower()
         args = parts[1].strip() if len(parts) > 1 else ""
 
@@ -772,8 +970,7 @@ class InstaBot:
             lines = []
             for a in self.accounts:
                 if a.is_dead():
-                    rem = int(a.fatal_until - now)
-                    st = f"recovering {rem}s (streak {a.fatal_streak})"
+                    st = f"recovering {int(a.fatal_until - now)}s (streak {a.fatal_streak})"
                 else:
                     dm_wait = max(0, int(a.dm_cooldown_until - now))
                     t_wait = max(0, int(a.title_cooldown_until - now))
@@ -792,7 +989,8 @@ class InstaBot:
         elif cmd == "help":
             await self._reply(
                 thread_id,
-                "cmds: ^cs <msg> <sec> | ^uncs | ^gcnc <name> <sec> | ^ungcnc | ^stop | ^stopall | ^status | ^reset | ^say <msg> | ^ping | ^id",
+                "cmds: ^cs <msg> <sec> | ^uncs | ^gcnc <name> <sec> | ^ungcnc | "
+                "^stop | ^stopall | ^status | ^reset | ^say <msg> | ^ping | ^id",
             )
         elif cmd == "cs":
             if not args:
@@ -800,41 +998,49 @@ class InstaBot:
             msg_text, delay = self._parse_text_and_delay(args, 0.5)
             if not msg_text:
                 return
-            self._stop_cs(thread_id)
-            variants = build_cs_variants(msg_text)
-            active = self._alive_accounts()
-            print(f"[*] ^cs START ({thread_id[-6:]}) pool={len(active)} delay={delay}s '{msg_text}'")
-            self._spawn(self.cs_tasks, thread_id,
-                        self._cs_round_robin_loop(thread_id, variants, delay))
+            async with self.cs_lock:
+                self._stop_cs(thread_id)
+                variants = build_cs_variants(msg_text)
+                self._spawn(self.cs_tasks, thread_id,
+                            self._cs_round_robin_loop(thread_id, variants, delay))
+            print(f"[*] ^cs START ({thread_id[-6:]}) delay={delay}s '{msg_text}'")
         elif cmd in ("uncs", "unspam"):
-            self._stop_cs(thread_id)
+            stopped = self._stop_cs(thread_id)
+            await self._reply(thread_id, "^cs stopped." if stopped else "no ^cs running.")
         elif cmd == "gcnc":
             if not args:
                 return
             gc_name, delay = self._parse_text_and_delay(args, 0.8)
             if not gc_name:
                 return
-            self._stop_gcnc(thread_id)
-            variants = build_gcnc_variants(gc_name)
-            active = self._alive_accounts()
-            print(f"[*] ^gcnc START ({thread_id[-6:]}) pool={len(active)} delay={delay}s '{gc_name}'")
-            self._spawn(self.gcnc_tasks, thread_id,
-                        self._gcnc_round_robin_loop(thread_id, variants, delay))
+            async with self.gcnc_lock:
+                self._stop_gcnc(thread_id)
+                variants = build_gcnc_variants(gc_name)
+                self._spawn(self.gcnc_tasks, thread_id,
+                            self._gcnc_round_robin_loop(thread_id, variants, delay))
+            print(f"[*] ^gcnc START ({thread_id[-6:]}) delay={delay}s '{gc_name}'")
         elif cmd == "ungcnc":
-            self._stop_gcnc(thread_id)
+            stopped = self._stop_gcnc(thread_id)
+            await self._reply(thread_id, "^gcnc stopped." if stopped else "no ^gcnc running.")
         elif cmd == "stop":
-            self._stop_cs(thread_id)
-            self._stop_gcnc(thread_id)
+            s1 = self._stop_cs(thread_id)
+            s2 = self._stop_gcnc(thread_id)
+            if s1 or s2:
+                await self._reply(thread_id, "stopped.")
         elif cmd == "stopall":
-            self._cancel_all()
+            await self._cancel_all()
+            await self._reply(thread_id, "all loops stopped.")
 
+    # -- polling -----------------------------------------------------------
     async def poll_inbox(self):
         url = f"{API_BASE}/direct_v2/inbox/"
         error_streak = 0
+        param_retry_at = 0.0
+        profile_idx = INBOX_PARAM_PROFILES.index(self.inbox_params) if self.inbox_params in INBOX_PARAM_PROFILES else len(INBOX_PARAM_PROFILES) - 1
 
         while True:
             if self.listener.is_dead():
-                if not self._failover_listener():
+                if not await self._failover_listener():
                     print("[!] All accounts recovering — waiting 15s")
                     await asyncio.sleep(15.0)
                     continue
@@ -852,10 +1058,9 @@ class InstaBot:
                 state = self.listener.check_response(resp, kind="poll")
 
                 if state == "fatal":
-                    if not self._failover_listener():
+                    if not await self._failover_listener():
                         await asyncio.sleep(10.0)
                     continue
-
                 if state == "ratelimit":
                     await asyncio.sleep(5.0)
                     continue
@@ -864,11 +1069,15 @@ class InstaBot:
                     error_streak = 0
                     for tid, text in self._process_inbox_payload(resp.json()):
                         print(f"[CMD] {text} ({tid[-6:]})")
-                        asyncio.create_task(self.handle_command(tid, text))
+                        self._spawn_cmd(tid, text)
                 else:
                     error_streak += 1
                     print(f"[!] inbox {resp.status_code}: {resp.text[:160]}")
-                    if error_streak >= 3:
+                    if error_streak >= 3 and now >= param_retry_at:
+                        profile_idx = (profile_idx + 1) % len(INBOX_PARAM_PROFILES)
+                        self.inbox_params = INBOX_PARAM_PROFILES[profile_idx]
+                        print(f"[*] inbox params → profile #{profile_idx + 1}")
+                        param_retry_at = now + 60.0
                         await asyncio.sleep(8.0)
             except asyncio.CancelledError:
                 raise
@@ -882,7 +1091,7 @@ class InstaBot:
             await self.bootstrap()
             await self.poll_inbox()
         finally:
-            self._cancel_all()
+            await self._cancel_all()
             for acc in self.accounts:
                 try:
                     await acc.session.close()
@@ -890,10 +1099,14 @@ class InstaBot:
                     pass
 
 
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 async def main():
     attempt = 0
     while True:
         attempt += 1
+        started = time.monotonic()
         try:
             print(f"[SUP] starting bot (attempt {attempt})")
             await InstaBot().run()
@@ -904,6 +1117,9 @@ async def main():
         except Exception as e:
             import traceback
             traceback.print_exc()
+            uptime = time.monotonic() - started
+            if uptime > 120:  # healthy long run → reset backoff
+                attempt = 1
             backoff = min(5 * attempt, 60)
             print(f"[SUP] crash: {type(e).__name__} — restart in {backoff}s")
             await asyncio.sleep(backoff)
